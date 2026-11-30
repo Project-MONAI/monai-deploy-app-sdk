@@ -25,7 +25,10 @@ from __future__ import annotations
 import importlib.util
 from typing import Tuple
 
+from .admission import nvml_device_index, nvml_free_vram_bytes, uid_matches_on_disk
+from .conditions import ReArmingCountCondition
 from .context import StudyContext, clear, get_current, set_current
+from .daemon import run_serve_daemon
 from .publish import discard_stage, publish_study, purge_stale_stage, stage_dir_for, sweep_stale_scratch
 from .release import GUARD, ReleaseGuard
 from .scratch import (
@@ -39,6 +42,7 @@ from .scratch import (
     study_slug,
 )
 from .state import BUSY, IDLE, INITIALIZING, STATE, DaemonState
+from .writers import ServeWriterMixin
 
 __all__ = [
     "BUSY",
@@ -46,26 +50,32 @@ __all__ = [
     "GUARD",
     "IDLE",
     "INITIALIZING",
+    "ReArmingCountCondition",
     "ReleaseGuard",
     "STATE",
     "ScratchError",
+    "ServeWriterMixin",
     "StudyContext",
     "check_free_space",
     "clear",
     "create_study_scratch",
     "discard_stage",
     "get_current",
+    "nvml_device_index",
+    "nvml_free_vram_bytes",
     "publish_study",
     "purge_orphan_scratch_roots",
     "purge_stale_stage",
     "purge_study_scratch",
     "require_serve_dependencies",
+    "run_serve_daemon",
     "scratch_dir_for",
     "scratch_root",
     "set_current",
     "stage_dir_for",
     "study_slug",
     "sweep_stale_scratch",
+    "uid_matches_on_disk",
 ]
 
 _SERVE_REQUIRED_PACKAGES: Tuple[Tuple[str, str], ...] = (

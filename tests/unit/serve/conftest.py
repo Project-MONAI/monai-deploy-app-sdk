@@ -40,6 +40,7 @@ def _ensure_serve_importable_without_holoscan() -> None:
         deploy_pkg = types.ModuleType("monai.deploy")
         deploy_pkg.__path__ = [str(_REPO_ROOT / "monai" / "deploy")]
         sys.modules["monai.deploy"] = deploy_pkg
+        sys.modules["monai"].deploy = deploy_pkg  # type: ignore[attr-defined]
 
 
 _ensure_serve_importable_without_holoscan()
