@@ -1,0 +1,74 @@
+{
+  "model": "quadratic_in_vsum",
+  "formula": "peak_mib = a*vsum^2 + b*vsum + c   (vsum in M-voxels)",
+  "vsum_definition": "MAX-OVER-PARTS (P9 serialization): the largest single part's resampled FULL-volume (pre-crop upper bound) voxel count in M-voxels. Parts run one-at-a-time (per-part fan-in re-arms), so the resident logit-stack peak is the biggest part \u2014 never a sum (summing the 5 same-config total parts would over-reject ~5x).",
+  "a": 0.0,
+  "b": 208.141,
+  "c": 500.41,
+  "safety_factor_default": 1.15,
+  "fit_method": "monotone_upper_bound_line (a<0 fallback; exact 3-point quadratic was concave, a_exact=-5.715484)",
+  "fit_note": "The exact 3-point quadratic through the measured ts-fast points is concave (a_exact=-5.715484 < 0): downward-opening, non-conservative for admission (negative beyond the fit range; cannot reject oversized studies). Replaced with the monotone upper-bound line (a=0): slope = A->C secant, intercept = max per-point residual cover. quadratic_in_vsum formula and JSON schema unchanged (a=0 is a legal degenerate case). See 59-05 SUMMARY deviation record.",
+  "fit_points": [
+    {
+      "study": "S44238",
+      "study_uid": "1.3.6.1.4.1.14519.5.2.1.151951588275935434721026671160661844238",
+      "payload": "soak_a_44238",
+      "shape_z_y_x": [
+        42,
+        512,
+        512
+      ],
+      "vsum_mvox": 1.416,
+      "peak_mib": 438.0,
+      "source": "59-05 soak run (evidence/soak-evidence.json)",
+      "predicted_mib": 795.1,
+      "fit_err_pct": 81.537
+    },
+    {
+      "study": "S64199",
+      "study_uid": "1.3.6.1.4.1.14519.5.2.1.148975385754651223840904422504008964199",
+      "payload": "soak_b_64199",
+      "shape_z_y_x": [
+        217,
+        512,
+        512
+      ],
+      "vsum_mvox": 6.878,
+      "peak_mib": 1932.0,
+      "source": "59-05 soak run (evidence/soak-evidence.json)",
+      "predicted_mib": 1932.0,
+      "fit_err_pct": 0.0
+    },
+    {
+      "study": "S61512",
+      "study_uid": "1.3.6.1.4.1.14519.5.2.1.66802524109965799176262374963996661512",
+      "payload": "soak_c_61512",
+      "shape_z_y_x": [
+        300,
+        512,
+        512
+      ],
+      "vsum_mvox": 18.318,
+      "peak_mib": 3956.0,
+      "source": "59-05 soak run (evidence/soak-evidence.json)",
+      "predicted_mib": 4313.1,
+      "fit_err_pct": 9.028
+    }
+  ],
+  "validation": {
+    "study": "S31322",
+    "source": "/raid/map_outputs/ct_ts_validation/tcia-dcm/cpu/08-24-2007-NA-CT-31322",
+    "shape_z_y_x": [
+      345,
+      512,
+      512
+    ],
+    "vsum_mvox": 43.355,
+    "predicted_mib": 9524.3,
+    "required_mib_incl_safety": 10952.9,
+    "headroom_mib": 30747,
+    "expected": "admitted by the gate (est 9524 MiB x1.15 = 10953 MiB <= headroom 30747 MiB) \u2014 the OOM probe is a header-inflated synthetic of this study (PITFALLS #12: OOM-class studies excluded from the gate corpus; probe only)"
+  },
+  "provenance": "59-05 ts-fast soak run soak-20260925-060916 (2026-09-25T10:09:16Z): sequential A(44238)/B(64199)/C(61512) + repeat-D on ONE persistent total daemon, GPU 1 (40,960 MiB A100, venv /tmp/monai-env/.venv/bin/python); B0 (model-resident baseline) = 9703 MiB; startup_used = 9701 MiB; live headroom constant = 30747 MiB (total 40960 - startup_used - slack 512); fit y = peak_gpu_used - startup_used per study; fit method: monotone_upper_bound_line (a<0 fallback; exact 3-point quadratic was concave, a_exact=-5.715484); part plans parsed from the daemon log budget_part_plans line (5 parts, ts-fast's own). staged payloads under /raid/tmp/v60-p59-soak/payloads; PROTECTED tcia tree read-only.",
+  "recompute_when": "weights or pipeline change, or a measured study deviates > 25% from the model"
+}
