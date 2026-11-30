@@ -504,8 +504,9 @@ class DICOMSeriesToVolumeOperator(Operator):
         Image Orientation Patient (0020,0037) holds direction cosines, which are unit vectors / normal
         by definition but often arrive as rounded Decimal Strings (i.e. not exactly normal). Normalizing
         the direction cosines would mean potentially reporting geometry that is not present; instead the
-        deviation is checked against COSINE_NORM_RAISE_ATOL in compute_affine_transform, and raw cosine
-        values are used throughout.
+        deviation is checked here against COSINE_NORM_RAISE_ATOL, and raw cosine values are used throughout.
+        Checking here rather than in compute_affine_transform covers every path that uses the normal,
+        including single-instance series that return without an affine.
         """
         row_cosine = np.asarray(iop[0:3], dtype=float)
         col_cosine = np.asarray(iop[3:6], dtype=float)
@@ -544,6 +545,23 @@ class DICOMSeriesToVolumeOperator(Operator):
                 f"because which of the two cosines is wrong cannot be known. The header is most "
                 f"likely corrupt, or the sender wrote Image Orientation Patient to very few "
                 f"decimal places: {list(iop[:6])}"
+            )
+
+        # Check direction cosine lengths against the expected unit length
+        row_norm = float(np.linalg.norm(row_cosine))
+        col_norm = float(np.linalg.norm(col_cosine))
+        worst_norm_error = max(abs(row_norm - 1.0), abs(col_norm - 1.0))
+        if worst_norm_error > self.COSINE_NORM_RAISE_ATOL:
+            raise SliceGeometryError(
+                f"Image Orientation Patient direction cosines are not unit length as transmitted: "
+                f"|r| = {row_norm:.12f}, |c| = {col_norm:.12f} (deviation {worst_norm_error:.3e}, "
+                f"limit {self.COSINE_NORM_RAISE_ATOL})"
+            )
+        if worst_norm_error > self.COSINE_NORM_ATOL:
+            self._logger.warning(
+                f"Image Orientation Patient direction cosines are not unit length as transmitted: "
+                f"|r| = {row_norm:.12f}, |c| = {col_norm:.12f} (deviation {worst_norm_error:.3e}, "
+                f"reporting tolerance {self.COSINE_NORM_ATOL}). Within tolerance; proceeding"
             )
 
         if abs(orthogonality) > self.COSINE_ORTHOGONALITY_ATOL:
@@ -1670,21 +1688,6 @@ class DICOMSeriesToVolumeOperator(Operator):
             )
         rx, ry, rz = (float(v) for v in row_cosine_raw)
         cx, cy, cz = (float(v) for v in col_cosine_raw)
-
-        # Check direction cosine normals against the expected unit length
-        worst_norm_error = max(abs(row_norm - 1.0), abs(col_norm - 1.0))
-        if worst_norm_error > self.COSINE_NORM_RAISE_ATOL:
-            raise SliceGeometryError(
-                f"Image Orientation Patient direction cosines are not unit length as transmitted: "
-                f"|r| = {row_norm:.12f}, |c| = {col_norm:.12f} (deviation {worst_norm_error:.3e}, "
-                f"limit {self.COSINE_NORM_RAISE_ATOL})"
-            )
-        if worst_norm_error > self.COSINE_NORM_ATOL:
-            self._logger.warning(
-                f"Image Orientation Patient direction cosines are not unit length as transmitted: "
-                f"|r| = {row_norm:.12f}, |c| = {col_norm:.12f} (deviation {worst_norm_error:.3e}, "
-                f"reporting tolerance {self.COSINE_NORM_ATOL}). Within tolerance; proceeding"
-            )
 
         # Extract and validate Pixel Spacing for the first slice
         pixel_spacing = self._get_tag_value(s_1, (0x0028, 0x0030))
