@@ -38,8 +38,9 @@ class DICOMSeriesToVolumeOperator(Operator):
     The data array will be a 3D image NumPy array with index order of `DHW`.
     Channel is limited to 1 as of now, and `C` is absent in the NumPy array.
 
-    Supports uniformly spaced acquisitions; refuses uniform-with-interior-gaps acquisitions
-    and non-uniform acquisitions (irregular spacing) unconditionally. The slices of a series
+    Supports uniformly spaced acquisitions. Series that are uniform with interior gaps, irregularly
+    spaced, or drift off a regular grid are handled by on_nonuniform: built with a warning ("warn",
+    the default) or refused ("raise"). The slices of a series
     must also share Image Orientation Patient, Pixel Spacing, and in-plane dimensions;
     series that mix geometries are not supported.
 
@@ -66,6 +67,11 @@ class DICOMSeriesToVolumeOperator(Operator):
     SPACING_UNIFORM_WITH_INTERIOR_GAPS = "uniform_with_interior_gaps"
     SPACING_IRREGULAR = "irregular"
 
+    # Nonuniformity
+    NONUNIFORM_RAISE = "raise"
+    NONUNIFORM_WARN = "warn"
+    NONUNIFORM_POLICIES = (NONUNIFORM_RAISE, NONUNIFORM_WARN)
+
     # Tolerances
     ORIENTATION_LOG_ATOL = 1e-6
     ORIENTATION_RAISE_ATOL = 1e-5
@@ -89,6 +95,7 @@ class DICOMSeriesToVolumeOperator(Operator):
         affine_lps_to_ras: bool = True,
         grid_residual_rtol: float = 0.1,
         slice_spacing_rtol: float = 0.01,
+        on_nonuniform: str = NONUNIFORM_WARN,
         **kwargs,
     ):
         """Create an instance for a containing application object.
@@ -122,6 +129,15 @@ class DICOMSeriesToVolumeOperator(Operator):
                                       a tenth of a slice.
             slice_spacing_rtol (float): Relative tolerance for comparing adjacent slice spacings.
                                       Default is 0.01.
+            on_nonuniform (str): What to do with a series whose slices do not form a complete,
+                                      uniformly spaced grid: irregular spacing, positions that drift
+                                      off the grid (grid_residual_rtol), or interior gaps.
+                                      "warn" (default) logs the gap diagnostics and builds the volume
+                                      anyway, stacking the present slices at the base spacing: suitable
+                                      for segmentation and rendering, but slices past a gap sit off their
+                                      stated positions and missing slices are absent from any volume
+                                      measured on the result. "raise" refuses the series with SliceGeometryError;
+                                      recommended for applications that report physical measurements.
         """
 
         for name, value in (
@@ -134,6 +150,8 @@ class DICOMSeriesToVolumeOperator(Operator):
                 raise ValueError(f"{name} must be a positive finite number, got {value!r}") from None
             if not np.isfinite(numeric) or numeric <= 0.0:
                 raise ValueError(f"{name} must be a positive finite number, got {value!r}")
+        if on_nonuniform not in self.NONUNIFORM_POLICIES:
+            raise ValueError(f"on_nonuniform must be one of {self.NONUNIFORM_POLICIES}, got {on_nonuniform!r}")
 
         self._logger = logging.getLogger("{}.{}".format(__name__, type(self).__name__))
         self.input_name_series = "study_selected_series_list"
@@ -141,6 +159,7 @@ class DICOMSeriesToVolumeOperator(Operator):
         self.affine_lps_to_ras = affine_lps_to_ras
         self.grid_residual_rtol = float(grid_residual_rtol)
         self.slice_spacing_rtol = float(slice_spacing_rtol)
+        self.on_nonuniform = on_nonuniform
 
         if not decoder_nvimgcodec.register_as_decoder_plugin():
             self._logger.warning("The nvimgcodec decoder plugin did not register successfully.")
@@ -1294,9 +1313,8 @@ class DICOMSeriesToVolumeOperator(Operator):
         }
 
     def _report_spacing(self, series, geometry: Dict) -> None:
-        """Logs the spacing regularity and refuses any series that is not a complete grid.
+        """Logs the spacing regularity and applies the on_nonuniform policy to any series that is not a complete grid.
 
-        A volume is produced only when the present slices form a complete, uniformly spaced grid.
         The gate runs in a fixed order, most diagnostic first, so that a series failing several
         checks is reported by its root cause:
 
@@ -1304,6 +1322,12 @@ class DICOMSeriesToVolumeOperator(Operator):
             2. grid residual - the positions drift off the grid cumulatively
             3. uniform with interior gaps - interior instances are absent from an otherwise uniform grid
             4. uniform - accepted if every slice origin lies on the affine's lattice (_check_step_model)
+
+        Cases 1-3 are non-uniform: with on_nonuniform="raise" they raise SliceGeometryError, with
+        "warn" the same message is logged as a warning and the volume is built from the present
+        slices at the base spacing. The lattice check in case 4 is not a spacing question (an origin
+        displaced within its plane) and always raises; a non-uniform series accepted under "warn"
+        skips it, because its origins are already known not to lie on a regular lattice.
 
         Logs the following diagnostics:
             slice_spacing_regularity: one of uniform | uniform_with_interior_gaps | irregular
@@ -1359,33 +1383,42 @@ class DICOMSeriesToVolumeOperator(Operator):
 
         # Irregular spacing
         if regularity == self.SPACING_IRREGULAR:
-            raise SliceGeometryError(
+            self._handle_nonuniform(
                 f"Slice spacing is irregular: gaps are not whole multiples of the estimated base "
                 f"spacing {spacing:.6f} mm.\n{detail}{corroboration}\n"
-                f"The series cannot be represented as a regularly sampled volume"
+                f"The series cannot be represented as a regularly sampled volume",
+                spacing,
+                positions.size,
             )
+            return
 
         # Grid residual check
         residual_limit = self.grid_residual_rtol * spacing
         if residual > residual_limit:
-            raise SliceGeometryError(
+            self._handle_nonuniform(
                 f"Slice positions drift off the regular grid: the worst slice sits "
                 f"{residual:.6f} mm from its grid position, above the limit of "
                 f"{residual_limit:.6f} mm ({self.grid_residual_rtol} x the {spacing:.6f} mm base "
                 f"spacing). Each individual gap may still be within {self.slice_spacing_rtol} of "
                 f"the base -- that is a pairwise test and this is the cumulative one.\n"
                 f"Raise grid_residual_rtol to accept this series, or treat the positions as "
-                f"unreliable"
+                f"unreliable",
+                spacing,
+                positions.size,
             )
+            return
 
         # Regular spacing with interior gaps
         if regularity == self.SPACING_UNIFORM_WITH_INTERIOR_GAPS:
-            raise SliceGeometryError(
+            self._handle_nonuniform(
                 f"Slice spacing is uniform with interior gaps: base spacing {spacing:.6f} mm, "
                 f"{outliers.size} gap(s) that are whole multiples of it, implying "
                 f"{missing} missing instance(s) across {positions.size} present slices "
-                f"({geometry['expected_slice_count']} grid positions).\n{detail}{corroboration}\n"
+                f"({geometry['expected_slice_count']} grid positions).\n{detail}{corroboration}",
+                spacing,
+                positions.size,
             )
+            return
 
         # Uniform spacing: the only classification left. The grid residual above tests positions
         # along the normal only; the affine also places each origin in-plane, so check that too
@@ -1393,6 +1426,21 @@ class DICOMSeriesToVolumeOperator(Operator):
         self._logger.debug(
             f"Slice spacing is uniform: {spacing:.6f} mm across {positions.size} slices "
             f"(worst grid residual {residual:.6f} mm)"
+        )
+
+    def _handle_nonuniform(self, message: str, spacing: float, plane_count: int) -> None:
+        """Applies on_nonuniform to a series that is not a complete, uniformly spaced grid.
+
+        "raise" raises SliceGeometryError with the message. "warn" logs it as a warning, stating
+        what the volume built anyway will and will not represent.
+        """
+        if self.on_nonuniform == self.NONUNIFORM_RAISE:
+            raise SliceGeometryError(message)
+        self._logger.warning(
+            f"{message}\non_nonuniform={self.on_nonuniform!r}: building the volume anyway from the "
+            f"{plane_count} present slices stacked at the {spacing:.6f} mm base spacing. Slices past a "
+            f"gap or off the grid are placed away from their stated positions, and measurements on "
+            f"this volume omit any missing slices. Set on_nonuniform='raise' to refuse such series"
         )
 
     def _check_step_model(self, ipp_sorted: List[np.ndarray], step_vector: np.ndarray, limit: float) -> None:

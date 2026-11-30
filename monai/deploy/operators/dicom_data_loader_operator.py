@@ -12,7 +12,7 @@
 import logging
 import os
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple, cast
+from typing import Dict, List, Optional, Tuple
 
 from pydicom.dataset import Dataset
 
@@ -152,6 +152,33 @@ class DICOMDataLoaderOperator(Operator):
         except Exception:  # noqa: BLE001 - logging helper must not raise
             return "unknown"
 
+    def _populate_attributes(self, populate, target, sop_instance, level: str) -> None:
+        """Runs a populate_*_attributes method without letting a malformed attribute drop the instance."""
+        try:
+            populate(target, sop_instance)
+        except Exception as ex:  # noqa: BLE001 - attribute metadata must never cost a slice
+            self._logger.warning(
+                f"Could not populate all {level} attributes from SOP Instance "
+                f"{self._sop_instance_uid(sop_instance)}: {ex}. The instance is kept"
+            )
+
+    def _ipp_key(self, sop_instance) -> Optional[Tuple[float, float, float]]:
+        """Image Position Patient as a float triple, or None when absent or unparsable (logged)."""
+        ipp = sop_instance.get("ImagePositionPatient", None)
+        if ipp is None:
+            return None
+        try:
+            values = tuple(float(v) for v in ipp)
+        except (TypeError, ValueError):
+            values = ()
+        if len(values) != 3:
+            self._logger.warning(
+                f"Image Position Patient (0020,0032) of SOP Instance {self._sop_instance_uid(sop_instance)} "
+                f"is not three numbers ({ipp!r}); the instance is kept without a position key"
+            )
+            return None
+        return (values[0], values[1], values[2])
+
     def _list_files(self, path, files: List[str]):
         """Collects fully qualified names of all files recursively given a directory path.
 
@@ -211,25 +238,32 @@ class DICOMDataLoaderOperator(Operator):
                     repeated_uids.append((str(sop_instance_uid), seen_sop_uids[sop_instance_uid]))
                     continue
 
+                # Read every identifier needed to place the instance before registering anything, so
+                # an instance that cannot be placed leaves no empty study or series behind
+                series_instance_uid = sop_instance[0x0020, 0x000E].value.name  # name is the UID as str
+
+                # Once a study or series is registered, nothing below may drop the instance: a
+                # dropped first instance leaves the series registered, later instances join it, and
+                # the series is returned one slice short -- silently, if the lost slice was an end.
+                # So attribute population only warns, and an unparsable position does not raise
                 if study_instance_uid not in study_dict:
                     study = DICOMStudy(study_instance_uid)
-                    self.populate_study_attributes(study, sop_instance)
                     study_dict[study_instance_uid] = study
-
-                series_instance_uid = sop_instance[0x0020, 0x000E].value.name  # name is the UID as str
+                    self._populate_attributes(self.populate_study_attributes, study, sop_instance, "study")
 
                 if series_instance_uid not in series_dict:
                     series = DICOMSeries(series_instance_uid)
                     series_dict[series_instance_uid] = series
                     study_dict[study_instance_uid].add_series(series)
-                    self.populate_series_attributes(series, sop_instance)
+                    self._populate_attributes(self.populate_series_attributes, series, sop_instance, "series")
 
                 # Prepare sop_map entry
                 series_key = (study_instance_uid, series_instance_uid)
                 sop_map.setdefault(series_key, {})
-                # Non-image files will be missing IPP; such instances are stored under the "None" key
-                ipp = sop_instance.get("ImagePositionPatient", None)
-                ipp_key = None if ipp is None else cast(Tuple[float, float, float], tuple(float(v) for v in ipp))
+                # Non-image files will be missing IPP; such instances are stored under the "None" key.
+                # So is an image whose IPP cannot be parsed: it is kept, and DICOMSeriesToVolumeOperator
+                # refuses a series with a present but unusable position rather than losing the slice
+                ipp_key = self._ipp_key(sop_instance)
                 sop_list = sop_map[series_key].setdefault(ipp_key, [])
                 if ipp_key is not None and sop_list:
                     # Duplicate spatial location found; reported, and the instance is kept
@@ -374,13 +408,14 @@ class DICOMDataLoaderOperator(Operator):
 
         try:
             series_number_de = sop_instance[0x0020, 0x0011]
-            if series_number_de is not None:
+            # Series Number is Type 2: present but empty (None) is valid and leaves it unset
+            if series_number_de is not None and series_number_de.value not in (None, ""):
                 val = series_number_de.value
                 if isinstance(val, valuerep.IS):
                     series.SeriesNumber = val.real
                 else:
                     series.SeriesNumber = int(val)
-        except KeyError:
+        except (KeyError, TypeError, ValueError):
             pass
 
         try:
@@ -419,7 +454,7 @@ class DICOMDataLoaderOperator(Operator):
                 series.row_direction_cosine = orientation[0:3]
                 series.col_direction_cosine = orientation[3:6]
 
-        except KeyError:
+        except (KeyError, TypeError, ValueError):
             pass
 
 
