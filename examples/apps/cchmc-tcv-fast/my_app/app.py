@@ -102,6 +102,7 @@ try:  # package-style import (my_app.*)
         StudyTimingCollector,
         get_study_id,
         nvtx_range,
+        timing_enabled,
     )
 except ImportError:  # flat import (my_app dir on sys.path, as the app runner provides)
     from config import find_jsonpkls_dir, load_inference_params, resolve_run_model_list
@@ -118,6 +119,7 @@ except ImportError:  # flat import (my_app dir on sys.path, as the app runner pr
         StudyTimingCollector,
         get_study_id,
         nvtx_range,
+        timing_enabled,
     )
 
 # output_labels: which segmentations are desired in the DICOM SEG / SR / SC
@@ -193,9 +195,14 @@ def _validate_cascade_producers(run_list: List[str], plans: Any) -> None:
 
 
 def timed_writer_compute(operator, base_class, name, op_input, op_output, context):
-    """Shared compute wrapper for the timed writer subclasses: NVTX range +
-    a structured timing record around the unmodified SDK
-    writer compute (subclassed, never edited)."""
+    """Shared compute wrapper for the timed writer subclasses.
+
+    When ``MAP_DEBUG_TIMING=1`` is set, wraps the SDK writer in an NVTX range
+    and records structured timing; otherwise calls ``base_class.compute``
+    directly with zero timing/JSON overhead.
+    """
+    if not timing_enabled():
+        return base_class.compute(operator, op_input, op_output, context)
     with nvtx_range(name):
         timing = GpuTiming(name)
         timing.start()

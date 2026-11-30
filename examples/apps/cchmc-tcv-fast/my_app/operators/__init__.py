@@ -22,6 +22,7 @@ from .gpu_util import (
     get_study_id,
     nvtx_range,
     set_study_id,
+    timing_enabled,
 )
 from .postprocess_operator import (
     PostprocessOperator,
@@ -69,4 +70,5 @@ __all__ = [
     "set_study_id",
     "get_study_id",
     "StudyTimingCollector",
+    "timing_enabled",
 ]
