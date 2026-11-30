@@ -9,15 +9,11 @@ foreign-uid spared).
 
 import os
 import shutil
-import sys
 import tempfile
 import time
 from pathlib import Path
 
-APP_DIR = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(APP_DIR))  # make my_app importable from any cwd
-
-from my_app import serve_scratch  # noqa: E402
+from monai.deploy.serve import scratch as serve_scratch
 
 
 def _plant_root(base: Path, fresh: bool) -> Path:
