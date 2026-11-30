@@ -116,7 +116,7 @@ python my_app -i "$HOLOSCAN_INPUT_PATH" -o "$HOLOSCAN_OUTPUT_PATH" -m "$HOLOSCAN
 ```
 
 ## Building the MAP
-It is recommended that the NVIDIA Clara Holoscan base image is pulled prior to building the MAP. If this base image is not pulled prior to MAP building, it will be done so automically during the build process, which will increase the build time from around 1/2 minutes to around 10/15 minutes. Ensure the base image matches the Holoscan SDK version being used in your environment (e.g. if you are using Holoscan SDK v3.2.0, replace `${holoscan-version}` with `v3.2.0`).
+It is recommended that the NVIDIA Clara Holoscan base image is pulled prior to building the MAP. If this base image is not pulled prior to MAP building, it will be done so automatically during the build process, which will increase the build time from around 1/2 minutes to around 10/15 minutes. Ensure the base image matches the Holoscan SDK version being used in your environment (e.g. if you are using Holoscan SDK v3.2.0, replace `${holoscan-version}` with `v3.2.0`).
 
 ```
 docker pull nvcr.io/nvidia/clara-holoscan/holoscan:${holoscan-version}-dgpu
@@ -156,7 +156,7 @@ docker image ls | grep ${tag_prefix}
 ## Display and Extract MAP Contents
 There are a few commands that can be executed in the command line to view MAP contents.
 
-To display some basic MAP manifests, use the `show` command. The following command will run and subsequently remove a MAP Docker container; the `show` command will display informaiton about the MAP-associated `app.json` and `pkg.json` files as command line outputs.
+To display some basic MAP manifests, use the `show` command. The following command will run and subsequently remove a MAP Docker container; the `show` command will display information about the MAP-associated `app.json` and `pkg.json` files as command line outputs.
 
 ```
 docker run --rm ${tag_prefix}-x64-workstation-dgpu-linux-amd64:${image_version} show
