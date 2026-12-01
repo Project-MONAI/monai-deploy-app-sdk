@@ -126,7 +126,7 @@ def run_serve_daemon(
             _clear_crashed_study_state()
             _DAEMON_STATE.reset()
             break
-        except BaseException:  # noqa: B036 - supervisor must bound all graph failures
+        except Exception:  # noqa: BLE001 - supervisor must bound all graph failures
             code, reason = 1, "graph_error"
             _LOG.exception("serve_daemon: graph error on attempt %d (port=%d)", attempt, listen_port)
             _stop_grpc_server_safe()

@@ -175,17 +175,20 @@ def test_ingress_validate_traversal_disjointness_and_hooks(tmp_path):
     # Path traversal outside payloads_root
     req_escape = SimpleNamespace(study_uid="S1", input_path=str(tmp_path), output_path=str(out_dir))
     _, err = ingress._validate(req_escape)
-    assert err is not None and err[0] == grpc.StatusCode.INVALID_ARGUMENT
+    assert err is not None
+    assert err[0] == grpc.StatusCode.INVALID_ARGUMENT
 
     # Output == payloads_root rejected
     req_root_out = SimpleNamespace(study_uid="S1", input_path=str(in_dir), output_path=str(root))
     _, err = ingress._validate(req_root_out)
-    assert err is not None and "dedicated subdirectory" in err[1]
+    assert err is not None
+    assert "dedicated subdirectory" in err[1]
 
     # Output overlapping input rejected
     req_overlap = SimpleNamespace(study_uid="S1", input_path=str(in_dir), output_path=str(in_dir / "sub"))
     _, err = ingress._validate(req_overlap)
-    assert err is not None and "overlap" in err[1]
+    assert err is not None
+    assert "overlap" in err[1]
 
     # Valid StudyInstanceUID match + preflight pass/reject (mock pydicom.dcmread)
     fake_ds = SimpleNamespace(StudyID="", StudyInstanceUID="1.2.840.999")
@@ -193,7 +196,8 @@ def test_ingress_validate_traversal_disjointness_and_hooks(tmp_path):
     with mock.patch.dict("sys.modules", {"pydicom": fake_pydicom}):
         req_ok = SimpleNamespace(study_uid="1.2.840.999", input_path=str(in_dir), output_path=str(out_dir))
         ctx, err = ingress._validate(req_ok)
-        assert err is None and ctx is not None
+        assert err is None
+        assert ctx is not None
         assert ctx.study_uid == "1.2.840.999"
         assert seen_preflight == [("1.2.840.999", 1)]
 
@@ -202,9 +206,12 @@ def test_ingress_validate_traversal_disjointness_and_hooks(tmp_path):
         fake_pydicom.dcmread = lambda *_a, **_kw: fake_ds_rej
         req_rej = SimpleNamespace(study_uid="REJECT-ME", input_path=str(in_dir), output_path=str(out_dir))
         ctx_r, err_r = ingress._validate(req_rej)
-        assert ctx_r is None and err_r == (grpc.StatusCode.INVALID_ARGUMENT, "preflight rejected")
+        assert ctx_r is None
+        assert err_r == (grpc.StatusCode.INVALID_ARGUMENT, "preflight rejected")
 
 
 def test_egress_rejects_empty_done_ports():
+    frag = _make_fragment()
+    ingress = _FakeIngress()
     with pytest.raises(ValueError, match="at least one"):
-        EgressOperator(fragment=_make_fragment(), ingress=_FakeIngress(), done_ports={})
+        EgressOperator(fragment=frag, ingress=ingress, done_ports={})

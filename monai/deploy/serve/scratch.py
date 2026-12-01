@@ -37,7 +37,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
-from typing import Optional, Tuple, Union
+from typing import Optional, Tuple
 
 __all__ = [
     "ScratchError",
@@ -108,6 +108,23 @@ def _required_mb() -> int:
     return int(os.environ.get("MAP_SCRATCH_REQUIRED_MB", "512"))
 
 
+def _is_abandoned_orphan_root(
+    p: Path, *, self_root_name: Optional[str], me: int, now: float, older_than_s: float
+) -> bool:
+    if not p.name.startswith(_DEFAULT_PREFIX) or p.name == self_root_name:
+        return False
+    try:
+        st = p.stat()
+    except OSError:
+        return False
+    if st.st_uid != me or p.is_symlink() or not p.is_dir() or (now - st.st_mtime <= older_than_s):
+        return False
+    try:
+        return any(c.is_dir() and c.name.startswith("study_") for c in p.iterdir())
+    except OSError:
+        return False
+
+
 def purge_orphan_scratch_roots(base: Optional[Path] = None, older_than_s: float = _ORPHAN_AGE_S) -> int:
     """Remove abandoned default-mode scratch roots left by hard-killed processes.
 
@@ -120,7 +137,6 @@ def purge_orphan_scratch_roots(base: Optional[Path] = None, older_than_s: float 
         Number of abandoned scratch roots removed.
     """
     base_dir = Path(base) if base is not None else Path(tempfile.gettempdir())
-    purged = 0
     try:
         entries = list(base_dir.iterdir())
     except OSError:
@@ -128,25 +144,11 @@ def purge_orphan_scratch_roots(base: Optional[Path] = None, older_than_s: float 
     now = time.time()
     me = os.getuid()
     self_root_name = Path(_DEFAULT_ROOT.name).name if _DEFAULT_ROOT is not None else None
+    purged = 0
     for p in entries:
-        if not p.name.startswith(_DEFAULT_PREFIX) or p.name == self_root_name:
-            continue
-        try:
-            st = p.stat()
-        except OSError:
-            continue
-        if st.st_uid != me or p.is_symlink() or not p.is_dir():
-            continue
-        if now - st.st_mtime <= older_than_s:
-            continue
-        try:
-            has_study = any(c.is_dir() and c.name.startswith("study_") for c in p.iterdir())
-        except OSError:
-            has_study = False
-        if not has_study:
-            continue
-        shutil.rmtree(p, ignore_errors=True)
-        purged += 1
+        if _is_abandoned_orphan_root(p, self_root_name=self_root_name, me=me, now=now, older_than_s=older_than_s):
+            shutil.rmtree(p, ignore_errors=True)
+            purged += 1
     return purged
 
 
@@ -157,7 +159,7 @@ def scratch_dir_for(uid: str) -> Path:
     return scratch_root() / f"study_{study_slug(uid)}"
 
 
-def check_free_space(root: Union[str, Path], required_mb: int) -> Tuple[bool, str]:
+def check_free_space(root: str | Path, required_mb: int) -> Tuple[bool, str]:
     """Check whether ``root`` has at least ``required_mb`` MiB free."""
     free = shutil.disk_usage(Path(root)).free
     need_bytes = required_mb * 1024**2
@@ -192,7 +194,7 @@ def create_study_scratch(uid: str) -> Tuple[Path, None]:
     return d, None
 
 
-def purge_study_scratch(path: Optional[Union[str, Path]]) -> None:
+def purge_study_scratch(path: str | Path | None) -> None:
     """Idempotently remove a study's scratch directory (safe on ``None`` or absent)."""
     if path is None:
         return

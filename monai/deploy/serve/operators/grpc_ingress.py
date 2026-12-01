@@ -48,7 +48,10 @@ from ..scratch import ScratchError, create_study_scratch, purge_study_scratch  #
 from ..state import INITIALIZING, STATE  # noqa: E402
 
 try:
-    from monai.deploy.conditions import AsynchronousCondition, AsynchronousEventState
+    from monai.deploy.conditions import (  # type: ignore[attr-defined]
+        AsynchronousCondition,
+        AsynchronousEventState,
+    )
     from monai.deploy.core import Operator as _OperatorBase
     from monai.deploy.core import OperatorSpec
 except ImportError:  # pragma: no cover - CPU-only unit tests without Holoscan
@@ -85,7 +88,7 @@ def _load_dicom_studies(input_path: Path) -> List[Any]:
     loader._logger = logging.getLogger("monai.deploy.serve.dicom_loader")
     loader.input_path = input_path
     loader._must_load = True
-    return DICOMDataLoaderOperator.load_data_to_studies(loader, input_path)
+    return list(DICOMDataLoaderOperator.load_data_to_studies(loader, input_path))
 
 
 class _MapServiceServicer(map_service_pb2_grpc.MapServiceServicer):
@@ -97,7 +100,7 @@ class _MapServiceServicer(map_service_pb2_grpc.MapServiceServicer):
 
     def CheckHealth(self, request: Any, context: Any) -> Any:  # noqa: N802 - gRPC method name
         snap = STATE.snapshot()
-        resp = map_service_pb2.HealthResponse(
+        resp = map_service_pb2.HealthResponse(  # type: ignore[attr-defined]
             status=snap["status"],
             queue_depth=snap["queue_depth"],
             queue_capacity=snap["queue_capacity"],
@@ -339,7 +342,7 @@ class GrpcIngressOperator(_OperatorBase):  # type: ignore[valid-type, misc]
         _CURRENT_INGRESS = self
         self._servicer = _MapServiceServicer(self)
         map_service_pb2_grpc.add_MapServiceServicer_to_server(self._servicer, self._grpc_server)
-        bound = self._grpc_server.add_insecure_port(f"{self._grpc_bind_host}:{self.port}")
+        bound = int(self._grpc_server.add_insecure_port(f"{self._grpc_bind_host}:{self.port}"))
         if bound == 0:
             raise RuntimeError(f"grpc_ingress: failed to bind {self._grpc_bind_host}:{self.port}")
         self._bound_port = bound
@@ -356,6 +359,25 @@ class GrpcIngressOperator(_OperatorBase):  # type: ignore[valid-type, misc]
         self._admitter.start()
         return bound
 
+    def _drain_abandoned_entries(self) -> List[StudyEntry]:
+        abandoned: List[StudyEntry] = []
+        with self._lock:
+            if self._in_flight is not None:
+                abandoned.append(self._in_flight)
+                self._in_flight = None
+            while True:
+                try:
+                    abandoned.append(self.queue.get_nowait())
+                except pyqueue.Empty:
+                    break
+            for entry in self._entries.values():
+                if entry not in abandoned:
+                    abandoned.append(entry)
+            self._entries.clear()
+            self._pending_uids.clear()
+            STATE.set_queue_depth(0)
+        return abandoned
+
     def stop_server(self, grace: float = 0.0) -> None:
         """Stop this operator's gRPC server, drain queued/active entries, and join the admitter."""
         self._stop_event.set()
@@ -368,26 +390,7 @@ class GrpcIngressOperator(_OperatorBase):  # type: ignore[valid-type, misc]
             self._grpc_server.stop(grace)
             self._grpc_server = None
 
-        # Drain and fail any active or queued entries so waiting RPCs and the
-        # admitter thread unblock cleanly and no scratch dirs are leaked.
-        abandoned: List[StudyEntry] = []
-        with self._lock:
-            if self._in_flight is not None:
-                abandoned.append(self._in_flight)
-                self._in_flight = None
-            while True:
-                try:
-                    abandoned.append(self.queue.get_nowait())
-                except pyqueue.Empty:
-                    break
-            for entry in list(self._entries.values()):
-                if entry not in abandoned:
-                    abandoned.append(entry)
-            self._entries.clear()
-            self._pending_uids.clear()
-            STATE.set_queue_depth(0)
-
-        for entry in abandoned:
+        for entry in self._drain_abandoned_entries():
             discard_stage(stage_dir_for(entry.ctx.output_path, entry.ctx.study_uid))
             purge_study_scratch(entry.ctx.scratch_path)
             if entry.error is None and entry.response is None:

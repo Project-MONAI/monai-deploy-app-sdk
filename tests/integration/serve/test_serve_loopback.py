@@ -57,14 +57,14 @@ def _make_synthetic_dicom(
     folder.mkdir(parents=True, exist_ok=True)
     path = folder / filename
     file_meta = FileMetaDataset()
-    file_meta.MediaStorageSOPClassUID = "1.2.840.10008.5.1.4.1.1.2"
+    file_meta.MediaStorageSOPClassUID = pydicom.uid.UID("1.2.840.10008.5.1.4.1.1.2")
     file_meta.MediaStorageSOPInstanceUID = generate_uid()
     file_meta.TransferSyntaxUID = ExplicitVRLittleEndian
 
     ds = FileDataset(str(path), {}, file_meta=file_meta, preamble=b"\0" * 128)
     ds.SOPClassUID = file_meta.MediaStorageSOPClassUID
     ds.SOPInstanceUID = file_meta.MediaStorageSOPInstanceUID
-    ds.StudyInstanceUID = study_instance_uid or generate_uid()
+    ds.StudyInstanceUID = pydicom.uid.UID(study_instance_uid) if study_instance_uid else generate_uid()
     ds.SeriesInstanceUID = generate_uid()
     ds.StudyID = study_id
     ds.Modality = modality

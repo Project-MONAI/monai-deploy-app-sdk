@@ -26,6 +26,7 @@ import logging
 import os
 import re
 import shutil
+import threading
 from pathlib import Path
 
 from .scratch import purge_orphan_scratch_roots, scratch_root, study_slug
@@ -39,6 +40,7 @@ __all__ = [
 ]
 
 _LOG = logging.getLogger(__name__)
+_PUBLISH_LOCK = threading.Lock()
 
 # Matches study_slug's scheme: sanitized base (1..48 chars) + '-' + 10-hex digest.
 _STUDY_DIR_RE = re.compile(r"^study_[A-Za-z0-9.+-]{1,48}-[0-9a-f]{10}$")
@@ -94,29 +96,30 @@ def purge_stale_stage(output_path: Path, study_uid: str) -> bool:
     slug = study_slug(study_uid)
     changed = False
 
-    stage = stage_dir_for(output_path, study_uid)
-    if stage.is_symlink():
-        _LOG.warning("serve_publish: stale stage is a symlink, removing link only: %s", stage)
-        stage.unlink()
-        changed = True
-    elif stage.exists():
-        shutil.rmtree(stage, ignore_errors=True)
-        _LOG.warning("serve_publish: purged stale stage %s (prior run killed)", stage)
-        changed = True
+    with _PUBLISH_LOCK:
+        stage = stage_dir_for(output_path, study_uid)
+        if stage.is_symlink():
+            _LOG.warning("serve_publish: stale stage is a symlink, removing link only: %s", stage)
+            stage.unlink()
+            changed = True
+        elif stage.exists():
+            shutil.rmtree(stage, ignore_errors=True)
+            _LOG.warning("serve_publish: purged stale stage %s (prior run killed)", stage)
+            changed = True
 
-    prev = output_path.with_name(output_path.name + ".prev-" + slug)
-    if prev.is_symlink():
-        _LOG.warning("serve_publish: stale backup is a symlink, removing link only: %s", prev)
-        prev.unlink()
-        changed = True
-    elif prev.exists():
-        if not output_path.exists() and not output_path.is_symlink():
-            os.rename(str(prev), str(output_path))
-            _LOG.warning("serve_publish: restored committed backup %s -> %s", prev, output_path)
-        else:
-            shutil.rmtree(prev, ignore_errors=True)
-            _LOG.warning("serve_publish: purged stale backup %s (final already exists)", prev)
-        changed = True
+        prev = output_path.with_name(output_path.name + ".prev-" + slug)
+        if prev.is_symlink():
+            _LOG.warning("serve_publish: stale backup is a symlink, removing link only: %s", prev)
+            prev.unlink()
+            changed = True
+        elif prev.exists():
+            if not output_path.exists() and not output_path.is_symlink():
+                os.rename(str(prev), str(output_path))
+                _LOG.warning("serve_publish: restored committed backup %s -> %s", prev, output_path)
+            else:
+                shutil.rmtree(prev, ignore_errors=True)
+                _LOG.warning("serve_publish: purged stale backup %s (final already exists)", prev)
+            changed = True
 
     return changed
 
@@ -141,18 +144,19 @@ def publish_study(stage: Path, final: Path) -> None:
         raise OSError(f"publish_study: stage {stage.name!r} does not match final {final.name!r}")
     prev = final.with_name(final.name + ".prev-" + stage.name[len(prefix) :])
     final.parent.mkdir(parents=True, exist_ok=True)
-    if final.is_symlink() or (final.exists() and not final.is_dir()):
-        raise OSError(f"publish_study: final path exists and is not a directory: {final}")
-    if final.exists():
-        os.rename(str(final), str(prev))
-    try:
-        os.rename(str(stage), str(final))
-    except OSError:
+    with _PUBLISH_LOCK:
+        if final.is_symlink() or (final.exists() and not final.is_dir()):
+            raise OSError(f"publish_study: final path exists and is not a directory: {final}")
+        if final.exists():
+            os.rename(str(final), str(prev))
+        try:
+            os.rename(str(stage), str(final))
+        except OSError:
+            if prev.exists():
+                os.rename(str(prev), str(final))
+            raise
         if prev.exists():
-            os.rename(str(prev), str(final))
-        raise
-    if prev.exists():
-        shutil.rmtree(prev, ignore_errors=True)
+            shutil.rmtree(prev, ignore_errors=True)
     _LOG.info("serve_publish: published %s -> %s (whole-tree swap)", stage, final)
 
 

@@ -111,6 +111,23 @@ class EgressOperator(_OperatorBase):  # type: ignore[valid-type, misc]
         for port in self._done_port_stage:
             spec.input(port)
 
+    def _drain_port(self, op_input: Any, port: str, default_stage: str, ctx: Optional[StudyContext]) -> set:
+        seen = set()
+        while True:
+            msg = op_input.receive(port)
+            if msg is None:
+                break
+            if not isinstance(msg, dict):
+                seen.add(default_stage)
+            else:
+                muid = msg.get("study_uid")
+                if ctx is not None and muid is not None and muid != ctx.study_uid:
+                    continue
+                seen.add(msg.get("stage") or default_stage)
+            with self._counts_lock:
+                self._received_counts[port] = self._received_counts.get(port, 0) + 1
+        return seen
+
     def compute(self, op_input: Any, op_output: Any, context: Any) -> None:
         # Drain ALL configured done ports on every fire: an unconsumed done
         # message stays in the receiver queue and causes Holoscan's event
@@ -118,21 +135,7 @@ class EgressOperator(_OperatorBase):  # type: ignore[valid-type, misc]
         ctx = get_current()
         stages = set()
         for port, default_stage in self._done_port_stage.items():
-            while True:
-                msg = op_input.receive(port)
-                if msg is None:
-                    break
-                if not isinstance(msg, dict):
-                    stages.add(default_stage)
-                    with self._counts_lock:
-                        self._received_counts[port] = self._received_counts.get(port, 0) + 1
-                    continue
-                muid = msg.get("study_uid")
-                if ctx is not None and muid is not None and muid != ctx.study_uid:
-                    continue
-                stages.add(msg.get("stage") or default_stage)
-                with self._counts_lock:
-                    self._received_counts[port] = self._received_counts.get(port, 0) + 1
+            stages |= self._drain_port(op_input, port, default_stage, ctx)
 
         if not stages:
             return
@@ -146,6 +149,59 @@ class EgressOperator(_OperatorBase):  # type: ignore[valid-type, misc]
         if complete:
             self._finalize(ctx)
 
+    def _build_success_response(self, latency_ms: float) -> Any:
+        records: List[Dict[str, Any]] = []
+        if self._timing_collector_fn is not None:
+            try:
+                records = list(self._timing_collector_fn(getattr(self, "fragment", self._fragment_ref)) or [])
+            except Exception as exc:  # noqa: BLE001 - timing must never block finalize
+                self._logger.warning("egress: timing collector failed: %s", exc)
+        resp = map_service_pb2.StudyResponse(status="OK", latency_ms=latency_ms)  # type: ignore[attr-defined]
+        for rec in records:
+            if not isinstance(rec, dict):
+                continue
+            try:
+                dur = float(rec.get("duration_ms", 0.0))
+            except (TypeError, ValueError):
+                self._logger.warning("egress: skipping invalid timing record: %r", rec)
+                continue
+            resp.stages.add(stage=str(rec.get("operator", rec.get("stage", "unknown"))), duration_ms=dur)
+        return resp
+
+    def _publish_or_discard(self, ctx: StudyContext, entry: Any) -> None:
+        stage = stage_dir_for(ctx.output_path, ctx.study_uid)
+        try:
+            if ctx.failure is not None:
+                discard_stage(stage)
+            else:
+                publish_study(stage, ctx.output_path)
+        except OSError as exc:
+            self._logger.error("egress: output publish failed for %s: %s: %s", ctx.study_uid, type(exc).__name__, exc)
+            if not entry.timed_out:
+                entry.response = None
+                entry.error = (grpc.StatusCode.INTERNAL, f"publish_failed: {type(exc).__name__}: {exc}")
+
+    def _log_done_counts(self, study_uid: str) -> None:
+        with self._counts_lock:
+            received = dict(self._received_counts)
+            self._received_counts = {}
+        if self._expected_done_counts is None:
+            return
+        if self._expected_done_counts == received:
+            self._logger.info(
+                "egress: done counts verified uid=%s: received %s (expected %s)",
+                study_uid,
+                received,
+                self._expected_done_counts,
+            )
+        else:
+            self._logger.warning(
+                "egress: done-count MISMATCH uid=%s: expected %s, received %s (advisory only)",
+                study_uid,
+                self._expected_done_counts,
+                received,
+            )
+
     def _finalize(self, ctx: StudyContext) -> None:
         """Atomically claim the in-flight entry, publish/discard, purge scratch, and unblock."""
         with self._ingress._lock:
@@ -157,84 +213,18 @@ class EgressOperator(_OperatorBase):  # type: ignore[valid-type, misc]
             self._logger.warning("egress: finalize for %s with no entry — already resolved; skipping", ctx.study_uid)
             return
 
-        latency_ms = (time.monotonic() - ctx.t_start) * 1000.0
-        records: List[Dict[str, Any]] = []
-        if self._timing_collector_fn is not None:
-            try:
-                records = list(self._timing_collector_fn(getattr(self, "fragment", self._fragment_ref)) or [])
-            except Exception as exc:  # noqa: BLE001 - timing must never block finalize
-                self._logger.warning("egress: timing collector failed: %s", exc)
-
         if not entry.timed_out:
             if ctx.failure is not None:
-                entry.error = (
-                    grpc.StatusCode.INTERNAL,
-                    f"stage_at_failure={ctx.failure[0]}; {ctx.failure[1]}",
-                )
+                entry.error = (grpc.StatusCode.INTERNAL, f"stage_at_failure={ctx.failure[0]}; {ctx.failure[1]}")
             else:
-                resp = map_service_pb2.StudyResponse(status="OK", latency_ms=latency_ms)
-                for rec in records:
-                    if not isinstance(rec, dict):
-                        continue
-                    try:
-                        dur = float(rec.get("duration_ms", 0.0))
-                    except (TypeError, ValueError):
-                        self._logger.warning("egress: skipping invalid timing record: %r", rec)
-                        continue
-                    resp.stages.add(
-                        stage=str(rec.get("operator", rec.get("stage", "unknown"))),
-                        duration_ms=dur,
-                    )
-                entry.response = resp
+                entry.response = self._build_success_response((time.monotonic() - ctx.t_start) * 1000.0)
 
-        stage = stage_dir_for(ctx.output_path, ctx.study_uid)
-        try:
-            if ctx.failure is not None:
-                # Discard only this attempt's staging tree; preserve any previously
-                # committed output at ctx.output_path so a failed retry never destroys
-                # a prior successful publish.
-                discard_stage(stage)
-            else:
-                publish_study(stage, ctx.output_path)
-        except OSError as exc:
-            self._logger.error(
-                "egress: output publish failed for %s: %s: %s",
-                ctx.study_uid,
-                type(exc).__name__,
-                exc,
-            )
-            if not entry.timed_out:
-                entry.response = None
-                entry.error = (
-                    grpc.StatusCode.INTERNAL,
-                    f"publish_failed: {type(exc).__name__}: {exc}",
-                )
-
+        self._publish_or_discard(ctx, entry)
         purge_study_scratch(ctx.scratch_path)
-
-        with self._counts_lock:
-            received = dict(self._received_counts)
-            self._received_counts = {}
-        if self._expected_done_counts is not None:
-            if self._expected_done_counts == received:
-                self._logger.info(
-                    "egress: done counts verified uid=%s: received %s (expected %s)",
-                    ctx.study_uid,
-                    received,
-                    self._expected_done_counts,
-                )
-            else:
-                self._logger.warning(
-                    "egress: done-count MISMATCH uid=%s: expected %s, received %s (advisory only)",
-                    ctx.study_uid,
-                    self._expected_done_counts,
-                    received,
-                )
+        self._log_done_counts(ctx.study_uid)
 
         study_context_clear()
         STATE.end_study()
-        # Release the UID reservation ONLY after all filesystem cleanup completes,
-        # so a retry for the same UID cannot race with our scratch/stage purge.
         with self._ingress._lock:
             if self._ingress._entries.get(ctx.study_uid) is entry:
                 self._ingress._entries.pop(ctx.study_uid, None)

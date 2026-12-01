@@ -325,6 +325,22 @@ class DICOMSegmentationWriterOperator(Operator):
             self.create_dicom_seg(seg_image_numpy, dicom_series, output_dir)
             break
 
+    def _normalize_explicit_layout(self, arr: np.ndarray) -> np.ndarray:
+        if self._input_array_layout == "whd":
+            if arr.ndim == 4 and arr.shape[0] == 1:
+                arr = arr[0]
+            if arr.ndim not in (3, 4):
+                raise ValueError(
+                    f"input_array_layout={self._input_array_layout!r} requires a 3D or 4D array, got ndim={arr.ndim}"
+                )
+            axes = (2, 1, 0) if arr.ndim == 3 else (2, 1, 0, arr.ndim - 1)
+            return np.transpose(arr, axes)
+        if arr.ndim in (3, 4):
+            return arr
+        raise ValueError(
+            f"input_array_layout={self._input_array_layout!r} requires a 3D or 4D array, got ndim={arr.ndim}"
+        )
+
     def _to_highdicom_frame_major(self, image: np.ndarray, dicom_series: DICOMSeries) -> np.ndarray:
         """Normalize a segmentation array to highdicom's expected layout.
 
@@ -344,47 +360,20 @@ class DICOMSegmentationWriterOperator(Operator):
         """
         arr = np.asarray(image)
         if self._input_array_layout is not None:
-            # Explicit layout declaration: authoritative, no shape guessing.
-            if self._input_array_layout == "whd":
-                if arr.ndim == 4 and arr.shape[0] == 1:
-                    # channel-first single channel: (1, W, H, D) -> (W, H, D)
-                    arr = arr[0]
-                if arr.ndim not in (3, 4):
-                    raise ValueError(
-                        f"input_array_layout={self._input_array_layout!r} requires a 3D or 4D "
-                        f"array, got ndim={arr.ndim}"
-                    )
-                # (W, H, D) -> frame-major (S, R, C): D->planes, H->rows, W->cols
-                axes = (2, 1, 0) if arr.ndim == 3 else (2, 1, 0, arr.ndim - 1)
-                arr = np.transpose(arr, axes)
-            elif arr.ndim in (3, 4):
-                pass  # "dhw": already frame-major (S, R, C[, segs]); preserve singleton frame axis
-            else:
-                raise ValueError(
-                    f"input_array_layout={self._input_array_layout!r} requires a 3D or 4D "
-                    f"array, got ndim={arr.ndim}"
-                )
-            return arr
-        # Legacy heuristic (when no layout is declared).
+            return self._normalize_explicit_layout(arr)
         sop_instances = dicom_series.get_sop_instances()
         num_frames = len(sop_instances)
         src0 = sop_instances[0].get_native_sop_instance()
-        rows = src0.Rows
-        cols = src0.Columns
+        rows, cols = src0.Rows, src0.Columns
         if arr.ndim == 4 and arr.shape[0] == 1 and num_frames != 1:
-            # channel-first single channel: (1, R, C, S) -> (R, C, S)
             arr = arr[0]
-        if arr.ndim == 3:
-            # Transpose only when unambiguous rows-first (R, C, S) and NOT already frame-major (S, R, C).
-            # Preserves cubic (N, N, N) frame-major inputs by default.
-            already_frame_major = arr.shape == (num_frames, rows, cols)
-            if not already_frame_major and arr.shape == (rows, cols, num_frames):
-                arr = np.transpose(arr, (2, 0, 1))
-        elif arr.ndim == 4:
-            # Transpose only when unambiguous rows-first (R, C, S, segs) and NOT already frame-major (S, R, C, segs).
-            already_frame_major = arr.shape[:3] == (num_frames, rows, cols)
-            if not already_frame_major and arr.shape[:3] == (rows, cols, num_frames):
-                arr = np.transpose(arr, (2, 0, 1, 3))
+        if (
+            arr.ndim in (3, 4)
+            and arr.shape[:3] != (num_frames, rows, cols)
+            and arr.shape[:3] == (rows, cols, num_frames)
+        ):
+            axes = (2, 0, 1) if arr.ndim == 3 else (2, 0, 1, 3)
+            arr = np.transpose(arr, axes)
         return arr
 
     def create_dicom_seg(self, image: np.ndarray, dicom_series: DICOMSeries, output_dir: Path):

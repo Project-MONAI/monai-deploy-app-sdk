@@ -51,7 +51,7 @@ class ReArmingCountCondition(_HoloscanCondition):  # type: ignore[valid-type, mi
             to fire (must satisfy ``1 <= count <= len(input_ports)``). When
             ``count < len(input_ports)``, callers must disable Holoscan's
             default per-port ``MessageAvailableCondition`` (e.g., via
-            ``spec.input(port, condition=ConditionType.NONE)``) so unpopulated
+            ``spec.input(port).condition(ConditionType.NONE)``) so unpopulated
             ports do not block scheduling.
         input_ports: Distinct input port names matching ``spec.input(...)``.
         name: Optional component name.
