@@ -240,8 +240,8 @@ measured in-container, two back-to-back studies show exactly 3 `model loaded`
 lines (one per config) and study 2 runs ~10 s faster than study 1 with no cold
 start. Batch mode (`-i/-o`) is untouched and 100% backward compatible.
 
-**RPC contract** (`my_app/proto/map_service.proto`; grpcio 1.83.1, protobuf
->=6.30,<7). Default port **8765** (`MAP_GRPC_PORT` overrides):
+**RPC contract** (`monai/deploy/serve/proto/map_service.proto`; installed via `monai-deploy-app-sdk[serve]`, grpcio 1.83.1, protobuf
+>=6.33,<7). Default port **8765** (`MAP_GRPC_PORT` overrides):
 
 | RPC | Contract |
 | --- | --- |
@@ -261,8 +261,9 @@ the study's partial output is purged), `DEADLINE_EXCEEDED` (study timeout).
 | `MAP_PAYLOADS_ROOT` | `/payloads` | Only paths under this mount are accepted |
 | `MAP_GRPC_QUEUE_DEPTH` | `4` | Bounded FIFO queue; full → `RESOURCE_EXHAUSTED` |
 | `MAP_GRPC_STUDY_TIMEOUT` | `900` (s) | Per-study budget; overrun → `DEADLINE_EXCEEDED`, scratch purged |
-| `MAP_SCRATCH_ROOT` | `/dev/shm` | Per-study scratch root (`study_<uid>` dirs) |
-| `MAP_SCRATCH_REQUIRED_MB` | — | Free-space guard threshold for scratch admission |
+| `MAP_SCRATCH_ROOT` | private `0700` tempdir | Per-study scratch root (`study_<slug>` dirs); set to `/dev/shm` with `--shm-size 4g` for RAM-backed scratch |
+| `MAP_SCRATCH_REQUIRED_MB` | `512` | Free-space guard threshold for scratch admission |
+| `MAP_DEBUG_TIMING` | *(off)* | Set to `1` to enable NVTX ranges and per-stage timing logs (default off in production) |
 
 **Launch** (the manifest `resources.sharedMemory: "4Gi"` in `my_app/app.yaml`
 propagates to `pkg.json` and `--shm-size config` consumes it):

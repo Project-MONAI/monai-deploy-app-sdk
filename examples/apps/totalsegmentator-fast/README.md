@@ -54,6 +54,7 @@ python -m my_app \
 | `HOLOSCAN_SCHEDULER_WORKERS` | `5` | Scheduler worker count. |
 | `HOLOSCAN_CONCURRENT_FRAGMENTS` | `1` | Max concurrent fragments. |
 | `HOLOSCAN_EMIT_NPY` | `1` | Gate for the debug/terminal numpy `.npy` + `emit_meta.json` writes. `1` (or unset) = writes (dev/validation default); `0` = disabled. The shipped MAP images bake `0`. |
+| `MAP_DEBUG_TIMING` | *(off)* | Set to `1` to enable NVTX ranges and per-stage timing logs (default off in production). |
 
 **Output contract** (into `-o`) — the DICOM-SEG/SR writers are **never optional**: every run
 produces the `SEG/` and `SR/` series regardless of settings. The debug/terminal numpy `.npy`
@@ -411,31 +412,46 @@ With the dev default (env unset/`1`), the numpy emits are added under the `-o` r
   (exact study shape, uint8, labels ≤ 2) + `emit_meta.json`.
 - Full contract (incl. plain-numpy / no-NIfTI): see [Output contract](#output-contract-into--o).
 
-## Persistent serve mode (v6.0)
+## Persistent serve mode (`monai.deploy.serve`)
 
-Both MAP images ship a second operational mode alongside batch: a **persistent in-graph
-gRPC daemon** (`serve` token on the container command). The daemon loads the task's model(s)
-**once at startup** and then serves an unbounded sequence of unary `ProcessStudy` calls —
-no cold start, no model reload per study. The **task is fixed at daemon startup** by
-`HOLOSCAN_TASK`; batch mode (`monai-deploy run -i/-o`) is untouched and 100% backward
-compatible (the shared-path EXACT v2.1 re-lock passed before the v6.0 bakes — Phase 59
-`59-03-relock2-report.json`: 99.9911 % / min-IoU 0.992111 / pins 2/2 / SR 24/24).
+Both MAP images ship a second operational mode alongside standard **batch (ephemeral)** mode:
+a **persistent in-graph gRPC daemon** (`serve` token on the container command) powered by the
+core SDK's optional `monai.deploy.serve` submodule (`pip install "monai-deploy-app-sdk[serve]"`).
+The daemon loads the task's model(s) **once at startup** and then serves an unbounded sequence
+of unary `ProcessStudy` calls — no cold start, no model reload per study. The **task is fixed
+at daemon startup** by `HOLOSCAN_TASK`; batch mode (`monai-deploy run -i/-o`) is untouched and
+100% backward compatible.
 
 **What runs under serve**
 
 - `total` — the 5-part cascade (organs / vertebrae / cardiac / muscles / ribs), all loaded once.
 - `body` — the single body model, loaded once.
-- `liver_segments` (crop-cascade family) — **refused at serve compose** (see anti-features).
+- `liver_segments` (crop-cascade family) — **refused at serve compose** (batch only).
 - Exactly **one study in flight**; further submissions queue in a bounded FIFO
   (`MAP_GRPC_QUEUE_DEPTH`, default 4).
 
-**RPC contract** (`my_app/proto/map_service.proto`; grpcio 1.83.1, protobuf >=6.30,<7).
+**RPC contract** (`monai/deploy/serve/proto/map_service.proto`; installed via
+`monai-deploy-app-sdk[serve]`, grpcio 1.83.1, protobuf >=6.33,<7).
 In-container port **8765** (`MAP_GRPC_PORT`):
 
 | RPC | Contract |
 | --- | --- |
 | `CheckHealth → HealthResponse` | `status` ∈ `INITIALIZING \| IDLE \| BUSY`; `models[]` residency (config/trainer/folds/patch_size, empty while INITIALIZING); `queue_depth` / `queue_capacity`; `in_flight_study_uid` ("" when idle). Answers fast even while BUSY — use it as the liveness/readiness probe. |
-| `ProcessStudy(study_uid, input_path, output_path) → StudyResponse` | Long unary RPC (10–120 s class). Paths-only: both paths must live under the payloads mount (`MAP_PAYLOADS_ROOT`, default `/payloads`). `study_uid` must equal the on-disk `StudyID` **or** `StudyInstanceUID` (whichever is populated and matches; the matched field is logged — TCIA-style studies with empty StudyID match via StudyInstanceUID). Success: `status="OK"`, `latency_ms` (admission → egress), per-stage `stages[]`. |
+| `ProcessStudy(study_uid, input_path, output_path) → StudyResponse` | Long unary RPC (10–120 s class). Paths-only: both paths must live under the payloads mount (`MAP_PAYLOADS_ROOT`, default `/payloads`). `study_uid` must equal the on-disk `StudyID` **or** `StudyInstanceUID` (whichever is populated and matches; the matched field is logged — TCIA-style studies with empty StudyID match via StudyInstanceUID). Success: `status="OK"`, `latency_ms` (admission → egress), and per-stage `stages[]` when `MAP_DEBUG_TIMING=1` is set. |
+
+**Quick serve test (baked container + `scripts/serve_client.py`):**
+
+```bash
+# 1. Start persistent daemon
+docker run --rm --gpus '"device=0"' --shm-size 4g --ulimit stack=33554432 \
+  -e HOLOSCAN_TASK=total -e HOLOSCAN_EMIT_NPY=0 -e MAP_PAYLOADS_ROOT=/payloads \
+  -v /path/to/payloads:/payloads -p 127.0.0.1:8765:8765 \
+  totalsegmentator-fast-total-x64-workstation-dgpu-linux-amd64:latest serve
+
+# 2. Poll health until status == "IDLE", then submit a study
+python scripts/serve_client.py health --port 8765
+python scripts/serve_client.py process <STUDY_UID> /payloads/in_study /payloads/out_study --port 8765
+```
 
 **Model residency (measured in-container on the final images, 3 studies each):**
 

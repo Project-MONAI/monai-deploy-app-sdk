@@ -30,11 +30,19 @@ If you have used MONAI in your research, please cite us! The citation can be exp
 
 ## Installation
 
-To install [the current release](https://pypi.org/project/monai-deploy-app-sdk/), you can simply run:
+To install [the current release](https://pypi.org/project/monai-deploy-app-sdk/) for standard **batch (ephemeral) mode** MAPs:
 
 ```bash
 pip install monai-deploy-app-sdk
 ```
+
+To also include the optional **persistent gRPC serve mode** runtime (`monai.deploy.serve`), install with the `[serve]` extra:
+
+```bash
+pip install "monai-deploy-app-sdk[serve]"
+```
+
+Batch-only installs do not pull in `grpcio`, `protobuf`, or `nvidia-ml-py`.
 
 ### Prerequisites
 
@@ -88,6 +96,37 @@ Tutorials are provided to help getting started with the App SDK, to name but a f
 #### [4) Creating a Segmentation app including visualization with Clara Viz](https://monai.readthedocs.io/projects/monai-deploy-app-sdk/en/stable/getting_started/tutorials/segmentation_clara-viz_app.html)
 
 #### [5) Creating a Segmentation app consuming a MONAI Bundle](https://monai.readthedocs.io/projects/monai-deploy-app-sdk/en/stable/getting_started/tutorials/monai_bundle_app.html)
+
+## Execution Modes: Batch (Ephemeral) vs. Serve (Persistent)
+
+MONAI Application Packages (MAPs) support two deployment models:
+
+### Batch (Ephemeral) Mode — Default
+
+Batch (ephemeral) mode is the standard way MAPs are built and executed. Each study launches a fresh container, loads the model weights into GPU memory, runs inference on one input folder, writes the outputs, and exits.
+
+- **Best for:** infrequent or one-off studies, strict per-study container isolation, and existing MONAI Deploy workflows.
+- **No extra dependencies:** works out of the box with `pip install monai-deploy-app-sdk`.
+- **Example batch MAPs:**
+  - [`examples/apps/simple_imaging_app`](examples/apps/simple_imaging_app)
+  - [`examples/apps/ai_spleen_seg_app`](examples/apps/ai_spleen_seg_app)
+  - [`examples/apps/ai_livertumor_seg_app`](examples/apps/ai_livertumor_seg_app)
+  - [`examples/apps/mednist_classifier_monaideploy`](examples/apps/mednist_classifier_monaideploy)
+  - [`examples/apps/cchmc_nnunet_fifteen_ckpt_app`](examples/apps/cchmc_nnunet_fifteen_ckpt_app)
+
+### Serve (Persistent) Mode — Optional (`monai.deploy.serve`)
+
+For high-throughput clinical or research pipelines, cold-starting a container and reloading multi-gigabyte deep learning weights (such as 5-fold nnU-Net ensembles or multi-part TotalSegmentator models) on every study adds tens of seconds of overhead per case.
+
+**Serve mode** (`pip install "monai-deploy-app-sdk[serve]"`) keeps the MAP running as a persistent gRPC daemon inside the Holoscan graph with models warm in GPU VRAM:
+
+- **Eliminates cold-start latency:** models and GPU memory pools stay loaded across studies.
+- **Dual-mode by design:** every serve-capable MAP built with `monai.deploy.serve` can still be run in standard **batch (ephemeral) mode** (`-i <in> -o <out>`) *or* launched as a persistent **serve daemon** (`serve`) from the **exact same container image**.
+- **Production-ready safety:** exposes `CheckHealth` and `ProcessStudy` gRPC endpoints, enforces one-study-at-a-time serial admission with a bounded queue, isolates per-study scratch in private `0700` directories, publishes outputs atomically via same-filesystem `os.rename`, and supports bounded in-process crash recovery.
+- **Example dual-mode (batch + serve) MAPs:**
+  - [`examples/apps/cchmc-tcv-fast`](examples/apps/cchmc-tcv-fast) — Thoracic CT cardiac + lung nnU-Net MAP (SEG, SR, SC)
+  - [`examples/apps/totalsegmentator-fast`](examples/apps/totalsegmentator-fast) — Multi-part TotalSegmentator CT MAP (SEG, SR)
+  - [`examples/apps/cchmc-nnunet-fast`](examples/apps/cchmc-nnunet-fast) — Pediatric UTE-MRI pulmonary 15-checkpoint nnU-Net MAP (SEG, SR, SC)
 
 ### [Examples](https://monai.readthedocs.io/projects/monai-deploy-app-sdk/en/stable/getting_started/examples.html)
 
