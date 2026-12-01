@@ -1619,16 +1619,17 @@ class DICOMSeriesToVolumeOperator(Operator):
         # A single projection image (CR/DX) may carry IOP and IPP but only Imager Pixel Spacing
         # (0018,1164), which is measured at the detector rather than in the patient, so it cannot
         # scale a patient-space affine. Load the image without an affine, as when IOP is absent,
-        # rather than refuse it; a present but non-positive or non-finite Pixel Spacing still raises
+        # rather than refuse it. A zero-length Pixel Spacing carries no value either, so it is
+        # treated as absent; a present but unparsable, short, non-positive or non-finite one still raises
         ps_state, _ = self._tag_state(sop_instance, (0x0028, 0x0030), 2)
-        if ps_state == "absent":
+        if ps_state in ("absent", "empty"):
             imager_state, _ = self._tag_state(sop_instance, (0x0018, 0x1164), 2)
             has_imager = imager_state == "ok"
             note = "; Imager Pixel Spacing (0018,1164) is detector-plane, not patient-space" if has_imager else ""
             log = self._logger.info if has_imager else self._logger.warning
             log(
                 f"Single-instance series carries Image Orientation Patient and Image Position Patient "
-                f"but no Pixel Spacing (0028,0030){note}; no affine transform is computed. "
+                f"but no Pixel Spacing (0028,0030) value ({ps_state}){note}; no affine transform is computed. "
                 f"SOP Instance UID {self._sop_uid(sop_instance)}"
             )
             return
