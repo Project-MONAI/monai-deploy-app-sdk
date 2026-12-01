@@ -55,7 +55,14 @@ def test_rearming_count_condition_validation_and_rearm():
     with pytest.raises(ValueError):
         ReArmingCountCondition(None, 3, ["a", "b"])
 
-    cond = ReArmingCountCondition(None, 2, ["p1", "p2"])
+    try:
+        from holoscan.core import Fragment
+
+        fragment = Fragment()
+    except ImportError:
+        fragment = None
+
+    cond = ReArmingCountCondition(fragment, 2, ["p1", "p2"])
     queues = {"p1": (0, 0), "p2": (0, 0)}
 
     class _FakeReceiver:

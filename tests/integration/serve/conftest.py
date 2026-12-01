@@ -22,7 +22,7 @@ _REPO_ROOT = Path(__file__).resolve().parents[3]
 
 
 def _ensure_serve_importable_without_holoscan() -> None:
-    if importlib.util.find_spec("holoscan") is not None:
+    if importlib.util.find_spec("holoscan") is not None and importlib.util.find_spec("tritonclient") is not None:
         return
     if "monai" not in sys.modules:
         monai_pkg = types.ModuleType("monai")

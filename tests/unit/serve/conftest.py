@@ -22,15 +22,14 @@ _REPO_ROOT = Path(__file__).resolve().parents[3]
 
 
 def _ensure_serve_importable_without_holoscan() -> None:
-    """Stub ``monai`` / ``monai.deploy`` package shells if ``holoscan`` is absent.
+    """Stub ``monai`` / ``monai.deploy`` package shells if full SDK deps are absent.
 
-    ``monai/deploy/__init__.py`` eagerly imports ``holoscan`` via
-    ``monai.deploy.conditions``. When running pure-Python serve unit tests in a
-    lightweight CPU-only environment without Holoscan installed, register
-    namespace-like package stubs so ``monai.deploy.serve.*`` loads directly
-    from the repository tree.
+    ``monai/deploy/__init__.py`` eagerly imports ``holoscan`` and ``tritonclient``.
+    When running pure-Python serve unit tests in a lightweight environment where
+    either is absent, register namespace-like package stubs so
+    ``monai.deploy.serve.*`` loads directly from the repository tree.
     """
-    if importlib.util.find_spec("holoscan") is not None:
+    if importlib.util.find_spec("holoscan") is not None and importlib.util.find_spec("tritonclient") is not None:
         return
     if "monai" not in sys.modules:
         monai_pkg = types.ModuleType("monai")
