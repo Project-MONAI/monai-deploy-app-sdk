@@ -47,6 +47,9 @@ pandas
 # tritonclient's hard bound (>=6.30,<7) — never 7.x. Codegen (grpcio-tools) is dev-only
 # and intentionally NOT listed here (committed stubs ride via COPY ./app).
 grpcio==1.83.1
-protobuf>=6.30,<7
+protobuf>=6.33,<7
+nvidia-ml-py>=12,<14
+holoscan-cu13>=4.3.0,<4.7.0
+holoscan-cli>=4.3.0,<4.7.0
 
 # NOT listed (packager installs these itself): holoscan-cu13, monai-deploy-app-sdk.
