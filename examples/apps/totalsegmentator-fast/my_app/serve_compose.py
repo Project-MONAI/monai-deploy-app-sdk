@@ -191,22 +191,17 @@ def compose_serve(app: "TotalSegFastApp") -> None:
         if not budget_cfgs:
             return None
         free_vram = nvml_free_vram_bytes()
-        if free_vram is None:
+        if free_vram is None or budget_state["headroom_mib"] is None or budget_part_plans is None:
             return None
-        study_peak_mib = None
-        if budget_part_plans is not None:
-            try:
-                est, _detail = estimate_study_peak_mib(ctx.input_path, budget_part_plans)
-                study_peak_mib = est
-            except StudyShapeError as exc:
-                logger.warning(
-                    "budget_check uid=%s: shape estimate unavailable (%s); flat fallback", ctx.study_uid, exc
-                )
+        try:
+            est, _detail = estimate_study_peak_mib(ctx.input_path, budget_part_plans)
+        except StudyShapeError as exc:
+            logger.warning("budget_check uid=%s: shape estimate unavailable (%s); admitting", ctx.study_uid, exc)
+            return None
         ok, detail = check_study_budget(
-            budget_cfgs,
-            free_vram_bytes=int(free_vram),
-            study_peak_mib=study_peak_mib,
+            estimate_mib=est,
             headroom_mib=budget_state["headroom_mib"],
+            free_vram_bytes=int(free_vram),
         )
         if ok:
             logger.info("budget_check uid=%s: %s", ctx.study_uid, detail)
