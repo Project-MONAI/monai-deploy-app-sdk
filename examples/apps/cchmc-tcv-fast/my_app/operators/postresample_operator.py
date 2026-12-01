@@ -495,7 +495,8 @@ class PostResampleOperator(Operator):
                 record["lowres_seg_shape"] = list(seg_full.shape)
                 record["lowres_seg_dtype"] = "uint8"
             StudyTimingCollector.record(self.fragment, record)
-            self._logger.info("timing: %s", json.dumps(record))
+            if timing._enabled:
+                self._logger.info("timing: %s", json.dumps(record))
 
             # /: release callback at the very end of compute —
             # after ALL emits. The cascade consumes only the emitted
