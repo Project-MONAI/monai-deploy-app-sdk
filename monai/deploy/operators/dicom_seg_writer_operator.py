@@ -343,35 +343,47 @@ class DICOMSegmentationWriterOperator(Operator):
         their current behavior).
         """
         arr = np.asarray(image)
-        if arr.ndim == 4 and arr.shape[0] == 1:
-            # channel-first single channel: (1, R, C, S) -> (R, C, S)
-            arr = arr[0]
         if self._input_array_layout is not None:
             # Explicit layout declaration: authoritative, no shape guessing.
             if self._input_array_layout == "whd":
+                if arr.ndim == 4 and arr.shape[0] == 1:
+                    # channel-first single channel: (1, W, H, D) -> (W, H, D)
+                    arr = arr[0]
+                if arr.ndim not in (3, 4):
+                    raise ValueError(
+                        f"input_array_layout={self._input_array_layout!r} requires a 3D or 4D "
+                        f"array, got ndim={arr.ndim}"
+                    )
                 # (W, H, D) -> frame-major (S, R, C): D->planes, H->rows, W->cols
                 axes = (2, 1, 0) if arr.ndim == 3 else (2, 1, 0, arr.ndim - 1)
                 arr = np.transpose(arr, axes)
-            elif arr.ndim == 3 or arr.ndim == 4:
-                pass  # "dhw": already frame-major (S, R, C[, segs])
+            elif arr.ndim in (3, 4):
+                pass  # "dhw": already frame-major (S, R, C[, segs]); preserve singleton frame axis
             else:
                 raise ValueError(
                     f"input_array_layout={self._input_array_layout!r} requires a 3D or 4D "
                     f"array, got ndim={arr.ndim}"
                 )
             return arr
-        # Legacy heuristic (unchanged behavior when no layout is declared).
-        src0 = dicom_series.get_sop_instances()[0].get_native_sop_instance()
+        # Legacy heuristic (when no layout is declared).
+        sop_instances = dicom_series.get_sop_instances()
+        num_frames = len(sop_instances)
+        src0 = sop_instances[0].get_native_sop_instance()
         rows = src0.Rows
         cols = src0.Columns
+        if arr.ndim == 4 and arr.shape[0] == 1 and num_frames != 1:
+            # channel-first single channel: (1, R, C, S) -> (R, C, S)
+            arr = arr[0]
         if arr.ndim == 3:
-            if arr.shape[0] == rows and arr.shape[1] == cols:
-                # rows-first volume (R, C, S) -> frame-major (S, R, C)
+            # Transpose only when unambiguous rows-first (R, C, S) and NOT already frame-major (S, R, C).
+            # Preserves cubic (N, N, N) frame-major inputs by default.
+            already_frame_major = arr.shape == (num_frames, rows, cols)
+            if not already_frame_major and arr.shape == (rows, cols, num_frames):
                 arr = np.transpose(arr, (2, 0, 1))
-            # else: assume already frame-major (S, R, C)
         elif arr.ndim == 4:
-            if arr.shape[1] == rows and arr.shape[2] == cols and arr.shape[0] != rows:
-                # (R, C, S, segs) -> (S, R, C, segs)
+            # Transpose only when unambiguous rows-first (R, C, S, segs) and NOT already frame-major (S, R, C, segs).
+            already_frame_major = arr.shape[:3] == (num_frames, rows, cols)
+            if not already_frame_major and arr.shape[:3] == (rows, cols, num_frames):
                 arr = np.transpose(arr, (2, 0, 1, 3))
         return arr
 

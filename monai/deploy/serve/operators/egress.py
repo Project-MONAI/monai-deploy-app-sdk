@@ -21,7 +21,6 @@ latches permanently in long-lived Holoscan graphs.
 from __future__ import annotations
 
 import logging
-import shutil
 import threading
 import time
 from typing import Any, Callable, Dict, List, Mapping, Optional
@@ -153,8 +152,6 @@ class EgressOperator(_OperatorBase):  # type: ignore[valid-type, misc]
             claimed = self._ingress._entries.pop(ctx.study_uid, None)
             entry = getattr(self._ingress, "_in_flight", None) or claimed
             self._ingress._in_flight = None
-            self._ingress._pending_uids.discard(ctx.study_uid)
-            STATE.set_queue_depth(self._ingress.queue.qsize())
 
         if entry is None:
             self._logger.warning("egress: finalize for %s with no entry — already resolved; skipping", ctx.study_uid)
@@ -177,23 +174,26 @@ class EgressOperator(_OperatorBase):  # type: ignore[valid-type, misc]
             else:
                 resp = map_service_pb2.StudyResponse(status="OK", latency_ms=latency_ms)
                 for rec in records:
+                    if not isinstance(rec, dict):
+                        continue
+                    try:
+                        dur = float(rec.get("duration_ms", 0.0))
+                    except (TypeError, ValueError):
+                        self._logger.warning("egress: skipping invalid timing record: %r", rec)
+                        continue
                     resp.stages.add(
                         stage=str(rec.get("operator", rec.get("stage", "unknown"))),
-                        duration_ms=float(rec.get("duration_ms", 0.0)),
+                        duration_ms=dur,
                     )
                 entry.response = resp
 
         stage = stage_dir_for(ctx.output_path, ctx.study_uid)
         try:
             if ctx.failure is not None:
+                # Discard only this attempt's staging tree; preserve any previously
+                # committed output at ctx.output_path so a failed retry never destroys
+                # a prior successful publish.
                 discard_stage(stage)
-                # Fail-closed guard: never rmtree if output_path overlaps input_path.
-                if not (
-                    ctx.output_path == ctx.input_path
-                    or ctx.output_path.is_relative_to(ctx.input_path)
-                    or ctx.input_path.is_relative_to(ctx.output_path)
-                ):
-                    shutil.rmtree(ctx.output_path, ignore_errors=True)
             else:
                 publish_study(stage, ctx.output_path)
         except OSError as exc:
@@ -233,6 +233,13 @@ class EgressOperator(_OperatorBase):  # type: ignore[valid-type, misc]
 
         study_context_clear()
         STATE.end_study()
+        # Release the UID reservation ONLY after all filesystem cleanup completes,
+        # so a retry for the same UID cannot race with our scratch/stage purge.
+        with self._ingress._lock:
+            if self._ingress._entries.get(ctx.study_uid) is entry:
+                self._ingress._entries.pop(ctx.study_uid, None)
+            self._ingress._pending_uids.discard(ctx.study_uid)
+            STATE.set_queue_depth(self._ingress.queue.qsize())
         entry.done_event.set()
         self._logger.info(
             "egress: study %s finalized%s",

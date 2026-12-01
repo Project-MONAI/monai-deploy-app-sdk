@@ -58,6 +58,15 @@ class _FakeIngress:
         self.queue = pyqueue.Queue(maxsize=4)
 
 
+def _make_fragment():
+    try:
+        from holoscan.core import Fragment
+
+        return Fragment()
+    except ImportError:
+        return None
+
+
 def test_egress_2port_and_3port_parameterization_and_publish(tmp_path):
     reset_for_tests()
     STATE.reset()
@@ -65,11 +74,14 @@ def test_egress_2port_and_3port_parameterization_and_publish(tmp_path):
     try:
         ingress = _FakeIngress()
         egress = EgressOperator(
-            fragment=None,
+            fragment=_make_fragment(),
             ingress=ingress,
             done_ports={"seg_done": "write_seg", "sr_done": "write_sr"},
             expected_done_counts={"seg_done": 1, "sr_done": 1},
-            timing_collector_fn=lambda _f: [{"operator": "infer", "duration_ms": 42.5}],
+            timing_collector_fn=lambda _f: [
+                {"operator": "infer", "duration_ms": 42.5},
+                {"operator": "bad", "duration_ms": None},
+            ],
         )
         spec = _FakeSpec()
         egress.setup(spec)
@@ -115,7 +127,7 @@ def test_egress_publish_oserror_is_contained_and_unblocks(tmp_path):
     STATE.mark_ready()
     try:
         ingress = _FakeIngress()
-        egress = EgressOperator(fragment=None, ingress=ingress, done_ports={"seg_done": "write_seg"})
+        egress = EgressOperator(fragment=_make_fragment(), ingress=ingress, done_ports={"seg_done": "write_seg"})
 
         ctx = StudyContext(study_uid="S-err", input_path=tmp_path / "in", output_path=tmp_path / "out")
         entry = StudyEntry(ctx=ctx, done_event=threading.Event())
@@ -154,7 +166,7 @@ def test_ingress_validate_traversal_disjointness_and_hooks(tmp_path):
         return None
 
     ingress = GrpcIngressOperator(
-        fragment=None,
+        fragment=_make_fragment(),
         payloads_root=root,
         preflight_validator=_preflight,
         start_server=False,
@@ -195,4 +207,4 @@ def test_ingress_validate_traversal_disjointness_and_hooks(tmp_path):
 
 def test_egress_rejects_empty_done_ports():
     with pytest.raises(ValueError, match="at least one"):
-        EgressOperator(fragment=None, ingress=_FakeIngress(), done_ports={})
+        EgressOperator(fragment=_make_fragment(), ingress=_FakeIngress(), done_ports={})

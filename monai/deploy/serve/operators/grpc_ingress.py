@@ -23,9 +23,9 @@ Hosts a synchronous ``grpcio`` server inside the Holoscan graph with:
 from __future__ import annotations
 
 import logging
+import math
 import os
 import queue as pyqueue
-import shutil
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -166,6 +166,10 @@ class _MapServiceServicer(map_service_pb2_grpc.MapServiceServicer):
                     _abort(budget_err[0], budget_err[1])
                     return None
 
+            # Validate timeout BEFORE admitting/enqueuing so a bad env var never
+            # strands a queued entry.
+            timeout = self._ingress._resolve_study_timeout()
+
             entry = StudyEntry(ctx=ctx, done_event=threading.Event())
             with self._ingress._lock:
                 if self._ingress.queue.full():
@@ -187,7 +191,6 @@ class _MapServiceServicer(map_service_pb2_grpc.MapServiceServicer):
                     )
                 STATE.set_queue_depth(self._ingress.queue.qsize())
 
-            timeout = float(os.environ.get("MAP_GRPC_STUDY_TIMEOUT", "900"))
             finished = entry.done_event.wait(timeout=timeout)
             if not finished:
                 entry.timed_out = True
@@ -202,28 +205,33 @@ class _MapServiceServicer(map_service_pb2_grpc.MapServiceServicer):
                 raise
             context.abort(grpc.StatusCode.UNKNOWN, f"internal handler error: {type(exc).__name__}: {exc}")
         finally:
-            if admitted and entry is not None and not entry.timed_out and ctx is not None:
-                with self._ingress._lock:
-                    if self._ingress._entries.get(ctx.study_uid) is entry:
-                        self._ingress._entries.pop(ctx.study_uid, None)
-                    self._ingress._pending_uids.discard(ctx.study_uid)
-                    STATE.set_queue_depth(self._ingress.queue.qsize())
-            elif reserved and not admitted and ctx is not None:
-                with self._ingress._lock:
-                    self._ingress._pending_uids.discard(ctx.study_uid)
-                    STATE.set_queue_depth(self._ingress.queue.qsize())
+            # For admitted studies, finalization (Egress._finalize or
+            # GrpcIngressOperator._finalize_entry) is the sole owner of
+            # _pending_uids release — never discard unconditionally here or a
+            # returning handler could delete a newer retry's reservation.
+            if reserved and not admitted and ctx is not None:
                 if ctx.scratch_path:
                     purge_study_scratch(ctx.scratch_path)
+                with self._ingress._lock:
+                    self._ingress._pending_uids.discard(ctx.study_uid)
+                    STATE.set_queue_depth(self._ingress.queue.qsize())
 
 
 _CURRENT_GRPC_SERVER: Optional[grpc.Server] = None
+_CURRENT_INGRESS: Optional["GrpcIngressOperator"] = None
 
 
 def stop_current_grpc_server() -> None:
-    """Stop the active in-graph gRPC server (idempotent, non-raising)."""
-    global _CURRENT_GRPC_SERVER
+    """Stop the active in-graph gRPC server and ingress admitter (idempotent, non-raising)."""
+    global _CURRENT_GRPC_SERVER, _CURRENT_INGRESS
+    ingress, _CURRENT_INGRESS = _CURRENT_INGRESS, None
     server, _CURRENT_GRPC_SERVER = _CURRENT_GRPC_SERVER, None
-    if server is not None:
+    if ingress is not None:
+        try:
+            ingress.stop_server(grace=0)
+        except Exception:  # noqa: BLE001 - teardown must not mask crash
+            pass
+    elif server is not None:
         try:
             server.stop(0)
         except Exception:  # noqa: BLE001 - teardown must not mask crash
@@ -302,6 +310,7 @@ class GrpcIngressOperator(_OperatorBase):  # type: ignore[valid-type, misc]
         self._grpc_server: Optional[grpc.Server] = None
         self._bound_port: int = self.port
         self._stop_event = threading.Event()
+        self._admitter: Optional[threading.Thread] = None
 
         if _OperatorBase is not object and self.condition is not None:
             super().__init__(fragment, self.condition, name=name)
@@ -311,11 +320,23 @@ class GrpcIngressOperator(_OperatorBase):  # type: ignore[valid-type, misc]
         if start_server:
             self.start_server()
 
+    def _resolve_study_timeout(self) -> float:
+        raw = os.environ.get("MAP_GRPC_STUDY_TIMEOUT", "900")
+        try:
+            val = float(raw)
+        except ValueError as exc:
+            raise ValueError(f"MAP_GRPC_STUDY_TIMEOUT must be a positive finite number, got {raw!r}") from exc
+        if not math.isfinite(val) or val <= 0:
+            raise ValueError(f"MAP_GRPC_STUDY_TIMEOUT must be a positive finite number, got {raw!r}")
+        return val
+
     def start_server(self) -> int:
         """Bind and start the gRPC server + serial admitter thread; return bound port."""
-        global _CURRENT_GRPC_SERVER
+        global _CURRENT_GRPC_SERVER, _CURRENT_INGRESS
+        self._resolve_study_timeout()
         self._grpc_server = grpc.server(ThreadPoolExecutor(max_workers=self.queue_capacity + 2))
         _CURRENT_GRPC_SERVER = self._grpc_server
+        _CURRENT_INGRESS = self
         self._servicer = _MapServiceServicer(self)
         map_service_pb2_grpc.add_MapServiceServicer_to_server(self._servicer, self._grpc_server)
         bound = self._grpc_server.add_insecure_port(f"{self._grpc_bind_host}:{self.port}")
@@ -336,17 +357,60 @@ class GrpcIngressOperator(_OperatorBase):  # type: ignore[valid-type, misc]
         return bound
 
     def stop_server(self, grace: float = 0.0) -> None:
-        """Stop this operator's gRPC server and signal the admitter thread to exit."""
+        """Stop this operator's gRPC server, drain queued/active entries, and join the admitter."""
         self._stop_event.set()
-        global _CURRENT_GRPC_SERVER
+        global _CURRENT_GRPC_SERVER, _CURRENT_INGRESS
+        if _CURRENT_INGRESS is self:
+            _CURRENT_INGRESS = None
         if self._grpc_server is not None:
             if _CURRENT_GRPC_SERVER is self._grpc_server:
                 _CURRENT_GRPC_SERVER = None
             self._grpc_server.stop(grace)
             self._grpc_server = None
 
+        # Drain and fail any active or queued entries so waiting RPCs and the
+        # admitter thread unblock cleanly and no scratch dirs are leaked.
+        abandoned: List[StudyEntry] = []
+        with self._lock:
+            if self._in_flight is not None:
+                abandoned.append(self._in_flight)
+                self._in_flight = None
+            while True:
+                try:
+                    abandoned.append(self.queue.get_nowait())
+                except pyqueue.Empty:
+                    break
+            for entry in list(self._entries.values()):
+                if entry not in abandoned:
+                    abandoned.append(entry)
+            self._entries.clear()
+            self._pending_uids.clear()
+            STATE.set_queue_depth(0)
+
+        for entry in abandoned:
+            discard_stage(stage_dir_for(entry.ctx.output_path, entry.ctx.study_uid))
+            purge_study_scratch(entry.ctx.scratch_path)
+            if entry.error is None and entry.response is None:
+                entry.error = (grpc.StatusCode.UNAVAILABLE, "serve daemon shutting down")
+            entry.done_event.set()
+
+        if self._admitter is not None and self._admitter is not threading.current_thread():
+            self._admitter.join(timeout=2.0)
+            self._admitter = None
+
     def setup(self, spec: OperatorSpec) -> None:
         spec.output(self._output_port)
+
+    def _filter_validated_studies(self, ctx: StudyContext, studies: Any) -> Any:
+        """Keep only the DICOM study matching ``ctx.study_uid`` if multiple studies were loaded."""
+        if not isinstance(studies, list) or len(studies) <= 1:
+            return studies
+        matched = []
+        for st in studies:
+            ok, _ = self._uid_matcher(ctx.study_uid, st)
+            if ok:
+                matched.append(st)
+        return matched
 
     def compute(self, op_input: Any, op_output: Any, context: Any) -> None:
         ctx = get_current()
@@ -357,8 +421,9 @@ class GrpcIngressOperator(_OperatorBase):  # type: ignore[valid-type, misc]
 
         if os.environ.get("MAP_GRPC_FAULT_INJECT") == "ingress_load":
             ctx.record_failure("ingress_load", "MAP_GRPC_FAULT_INJECT: injected load failure")
-            self._finalize_entry(ctx, ok=False)
+            # Park BEFORE unblocking the admitter so the next study's wake cannot be overwritten.
             self._repark()
+            self._finalize_entry(ctx, ok=False)
             return
 
         try:
@@ -366,16 +431,23 @@ class GrpcIngressOperator(_OperatorBase):  # type: ignore[valid-type, misc]
         except Exception as exc:  # noqa: BLE001 - surface typed INTERNAL instead of crashing graph
             ctx.record_failure("ingress_load", f"{type(exc).__name__}: {exc}")
             self._logger.exception("grpc_ingress: load failed for study %s", ctx.study_uid)
-            self._finalize_entry(ctx, ok=False)
             self._repark()
+            self._finalize_entry(ctx, ok=False)
+            return
+
+        studies = self._filter_validated_studies(ctx, studies)
+        if isinstance(studies, list) and not studies:
+            ctx.record_failure("ingress_load", f"no loaded DICOM study matched validated uid {ctx.study_uid!r}")
+            self._repark()
+            self._finalize_entry(ctx, ok=False)
             return
 
         if self._post_load_validator is not None:
             post_err = self._post_load_validator(ctx, studies)
             if post_err is not None:
                 ctx.record_failure(str(post_err[0]), str(post_err[1]))
-                self._finalize_entry(ctx, ok=False)
                 self._repark()
+                self._finalize_entry(ctx, ok=False)
                 return
 
         op_output.emit(studies, self._output_port)
@@ -397,15 +469,10 @@ class GrpcIngressOperator(_OperatorBase):  # type: ignore[valid-type, misc]
             claimed = self._entries.pop(ctx.study_uid, None)
             entry = self._in_flight or claimed
             self._in_flight = None
-            self._pending_uids.discard(ctx.study_uid)
 
+        # Discard only this attempt's staging and scratch; preserve any previously
+        # published output at ctx.output_path.
         discard_stage(stage_dir_for(ctx.output_path, ctx.study_uid))
-        if not (
-            ctx.output_path == ctx.input_path
-            or ctx.output_path.is_relative_to(ctx.input_path)
-            or ctx.input_path.is_relative_to(ctx.output_path)
-        ):
-            shutil.rmtree(ctx.output_path, ignore_errors=True)
         purge_study_scratch(ctx.scratch_path)
 
         if entry is not None and not entry.timed_out:
@@ -414,7 +481,9 @@ class GrpcIngressOperator(_OperatorBase):  # type: ignore[valid-type, misc]
 
         clear()
         STATE.end_study()
-        STATE.set_queue_depth(self.queue.qsize())
+        with self._lock:
+            self._pending_uids.discard(ctx.study_uid)
+            STATE.set_queue_depth(self.queue.qsize())
         if entry is not None:
             entry.done_event.set()
 

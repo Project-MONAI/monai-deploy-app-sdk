@@ -14,7 +14,6 @@
 from __future__ import annotations
 
 import importlib.util
-import sys
 from unittest import mock
 
 import pytest
@@ -42,14 +41,19 @@ def test_require_serve_dependencies_raises_actionable_error_when_missing():
 
 
 def test_pure_primitives_do_not_pull_ml_frameworks():
-    """Importing state/context/release/scratch/publish must not import torch or cupy."""
-    for mod in (
-        "monai.deploy.serve.state",
-        "monai.deploy.serve.context",
-        "monai.deploy.serve.release",
-        "monai.deploy.serve.scratch",
-        "monai.deploy.serve.publish",
-    ):
-        __import__(mod)
-    assert "torch" not in sys.modules
-    assert "cupy" not in sys.modules
+    """Pure serve primitive modules must not import torch, cupy, holoscan, or grpc."""
+    import ast
+    from pathlib import Path
+
+    import monai.deploy.serve as serve_pkg
+
+    serve_dir = Path(serve_pkg.__file__).resolve().parent
+    forbidden = {"torch", "cupy", "holoscan", "grpc"}
+    for name in ("state.py", "context.py", "release.py", "scratch.py", "publish.py", "admission.py"):
+        tree = ast.parse((serve_dir / name).read_text())
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    assert alias.name.split(".")[0] not in forbidden, f"{name} imports {alias.name}"
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                assert node.module.split(".")[0] not in forbidden, f"{name} imports from {node.module}"

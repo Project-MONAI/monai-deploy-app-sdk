@@ -114,23 +114,26 @@ def run_serve_daemon(
     code, reason, attempt = 0, "graph_terminated", 0
     while True:
         attempt += 1
-        app = app_factory()
         _LOG.info("serve_daemon: starting persistent gRPC daemon attempt=%d port=%d", attempt, listen_port)
         try:
+            app = app_factory()
             app.run()
             code, reason = 0, "graph_terminated"
             break
         except KeyboardInterrupt:
             code, reason = 130, "interrupt"
+            _stop_grpc_server_safe()
+            _clear_crashed_study_state()
+            _DAEMON_STATE.reset()
             break
         except BaseException:  # noqa: B036 - supervisor must bound all graph failures
             code, reason = 1, "graph_error"
             _LOG.exception("serve_daemon: graph error on attempt %d (port=%d)", attempt, listen_port)
-            if attempt > recovery_budget:
-                break
             _stop_grpc_server_safe()
             _clear_crashed_study_state()
             _DAEMON_STATE.reset()
+            if attempt > recovery_budget:
+                break
             _LOG.info(
                 "serve_daemon: in-process recovery %d/%d — re-composing graph",
                 attempt,

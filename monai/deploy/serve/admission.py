@@ -74,14 +74,23 @@ def nvml_free_vram_bytes(device_index: Optional[int] = None) -> Optional[int]:
     """Return free GPU VRAM in bytes via NVML, or ``None`` if unavailable.
 
     Uses ``pynvml`` without creating a CUDA context, so gRPC handler threads
-    remain ML-framework-free.
+    remain ML-framework-free. When ``device_index`` is omitted and
+    ``CUDA_VISIBLE_DEVICES`` specifies a GPU UUID (``GPU-...`` / ``MIG-...``),
+    resolves the handle by UUID so telemetry targets the actual inference GPU.
     """
     try:
         import pynvml  # type: ignore[import-not-found]
 
         pynvml.nvmlInit()
-        idx = nvml_device_index() if device_index is None else int(device_index)
-        handle = pynvml.nvmlDeviceGetHandleByIndex(idx)
+        if device_index is not None:
+            handle = pynvml.nvmlDeviceGetHandleByIndex(int(device_index))
+        else:
+            raw = os.environ.get("CUDA_VISIBLE_DEVICES", "").strip()
+            first = raw.split(",")[0].strip() if raw else ""
+            if first.startswith(("GPU-", "MIG-")):
+                handle = pynvml.nvmlDeviceGetHandleByUUID(first.encode("utf-8"))
+            else:
+                handle = pynvml.nvmlDeviceGetHandleByIndex(nvml_device_index())
         return int(pynvml.nvmlDeviceGetMemoryInfo(handle).free)
     except Exception as exc:  # noqa: BLE001 - graceful degrade when NVML absent
         _LOG.debug("nvml_free_vram_bytes unavailable: %s", exc)

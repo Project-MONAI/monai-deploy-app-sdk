@@ -78,27 +78,47 @@ def sweep_stale_scratch() -> int:
 
 
 def purge_stale_stage(output_path: Path, study_uid: str) -> bool:
-    """Admission-time purge of leftover ``.tmp-<slug>`` / ``.prev-<slug>`` dirs.
+    """Admission-time cleanup of leftover ``.tmp-<slug>`` / ``.prev-<slug>`` dirs.
+
+    * Incomplete ``.tmp-<slug>`` staging trees are always discarded.
+    * A leftover ``.prev-<slug>`` backup (created if a previous process died
+      mid-swap after moving ``output_path`` aside) is **restored** to
+      ``output_path`` when ``output_path`` is missing, preserving the last
+      committed output; if ``output_path`` already exists, ``.prev-<slug>`` is
+      removed.
 
     Returns:
-        ``True`` if any stale path was removed.
+        ``True`` if any stale path was restored or removed.
     """
     output_path = Path(output_path)
     slug = study_slug(study_uid)
-    purged = False
-    for stale in (
-        stage_dir_for(output_path, study_uid),
-        output_path.with_name(output_path.name + ".prev-" + slug),
-    ):
-        if stale.is_symlink():
-            _LOG.warning("serve_publish: stale path is a symlink, removing link only: %s", stale)
-            stale.unlink()
-            purged = True
-        elif stale.exists():
-            shutil.rmtree(stale, ignore_errors=True)
-            _LOG.warning("serve_publish: purged stale path %s (prior run killed)", stale)
-            purged = True
-    return purged
+    changed = False
+
+    stage = stage_dir_for(output_path, study_uid)
+    if stage.is_symlink():
+        _LOG.warning("serve_publish: stale stage is a symlink, removing link only: %s", stage)
+        stage.unlink()
+        changed = True
+    elif stage.exists():
+        shutil.rmtree(stage, ignore_errors=True)
+        _LOG.warning("serve_publish: purged stale stage %s (prior run killed)", stage)
+        changed = True
+
+    prev = output_path.with_name(output_path.name + ".prev-" + slug)
+    if prev.is_symlink():
+        _LOG.warning("serve_publish: stale backup is a symlink, removing link only: %s", prev)
+        prev.unlink()
+        changed = True
+    elif prev.exists():
+        if not output_path.exists() and not output_path.is_symlink():
+            os.rename(str(prev), str(output_path))
+            _LOG.warning("serve_publish: restored committed backup %s -> %s", prev, output_path)
+        else:
+            shutil.rmtree(prev, ignore_errors=True)
+            _LOG.warning("serve_publish: purged stale backup %s (final already exists)", prev)
+        changed = True
+
+    return changed
 
 
 def publish_study(stage: Path, final: Path) -> None:

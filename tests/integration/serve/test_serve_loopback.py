@@ -152,8 +152,15 @@ class _LoopbackHarness:
         self._compute_hook = compute_hook
         self.last_writer_inputs: Dict[str, _PortInput] = {}
 
+        try:
+            from holoscan.core import Fragment
+
+            fragment: Any = Fragment()
+        except ImportError:
+            fragment = None
+
         self.ingress = GrpcIngressOperator(
-            fragment=None,
+            fragment=fragment,
             port=port,
             host="127.0.0.1",
             payloads_root=payloads_root,
@@ -168,7 +175,7 @@ class _LoopbackHarness:
         serve_release.GUARD = serve_release.ReleaseGuard(lambda _cond: self._wake_event.set())
 
         self.egress = EgressOperator(
-            fragment=None,
+            fragment=fragment,
             ingress=self.ingress,
             done_ports=done_ports,
             expected_done_counts=expected_done_counts,

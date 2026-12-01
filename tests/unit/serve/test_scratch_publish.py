@@ -175,7 +175,19 @@ def test_purge_stale_stage_discard_and_sweep(tmp_path, monkeypatch):
     stale_study.mkdir()
     keep_other = sroot / "unrelated_dir"
     keep_other.mkdir()
-    purged = sweep_stale_scratch()
-    assert purged >= 1
+    with mock.patch("monai.deploy.serve.publish.purge_orphan_scratch_roots", return_value=0):
+        purged = sweep_stale_scratch()
+    assert purged == 1
     assert not stale_study.exists()
     assert keep_other.exists()
+
+
+def test_purge_stale_stage_restores_prev_when_final_missing(tmp_path):
+    final = tmp_path / "out_restore"
+    prev = final.with_name(final.name + ".prev-" + study_slug("S-restore"))
+    (prev / "SEG").mkdir(parents=True)
+    (prev / "SEG" / "seg.dcm").write_bytes(b"committed")
+
+    assert purge_stale_stage(final, "S-restore") is True
+    assert not prev.exists()
+    assert (final / "SEG" / "seg.dcm").read_bytes() == b"committed"

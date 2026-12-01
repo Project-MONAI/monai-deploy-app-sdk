@@ -48,7 +48,11 @@ class ReArmingCountCondition(_HoloscanCondition):  # type: ignore[valid-type, mi
     Args:
         fragment: Owning Holoscan ``Fragment`` or ``Application``.
         count: Number of distinct input ports with pending messages required
-            to fire (must satisfy ``1 <= count <= len(input_ports)``).
+            to fire (must satisfy ``1 <= count <= len(input_ports)``). When
+            ``count < len(input_ports)``, callers must disable Holoscan's
+            default per-port ``MessageAvailableCondition`` (e.g., via
+            ``spec.input(port, condition=ConditionType.NONE)``) so unpopulated
+            ports do not block scheduling.
         input_ports: Distinct input port names matching ``spec.input(...)``.
         name: Optional component name.
     """
