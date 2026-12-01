@@ -84,6 +84,13 @@ _SERVE_REQUIRED_PACKAGES: Tuple[Tuple[str, str], ...] = (
 )
 
 
+def _module_available(module_name: str) -> bool:
+    try:
+        return importlib.util.find_spec(module_name) is not None
+    except ModuleNotFoundError:
+        return False
+
+
 def require_serve_dependencies() -> None:
     """Verify optional ``[serve]`` runtime dependencies are installed.
 
@@ -91,7 +98,7 @@ def require_serve_dependencies() -> None:
         ImportError: if ``grpcio`` or ``protobuf`` is not importable, with
             an actionable ``pip install`` hint.
     """
-    missing = [pkg for mod, pkg in _SERVE_REQUIRED_PACKAGES if importlib.util.find_spec(mod) is None]
+    missing = [pkg for mod, pkg in _SERVE_REQUIRED_PACKAGES if not _module_available(mod)]
     if missing:
         joined = ", ".join(missing)
         raise ImportError(
