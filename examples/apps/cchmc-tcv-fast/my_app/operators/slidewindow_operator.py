@@ -758,4 +758,5 @@ class SlideWindowOperator(Operator):
             record["study"] = get_study_id(self.fragment)
             record["config"] = self.config_name
             StudyTimingCollector.record(self.fragment, record)
-            self._logger.info("timing: %s", json.dumps(record))
+            if timing._enabled:
+                self._logger.info("timing: %s", json.dumps(record))

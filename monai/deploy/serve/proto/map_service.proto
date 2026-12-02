@@ -33,9 +33,9 @@ message HealthResponse {
 }
 
 message StudyRequest {
-  string study_uid = 1;    // MUST equal the DICOM StudyID on disk (INVALID_ARGUMENT otherwise)
+  string study_uid = 1;    // MUST equal the DICOM StudyID or StudyInstanceUID on disk
   string input_path = 2;   // absolute path under MAP_PAYLOADS_ROOT containing DICOM instances
-  string output_path = 3;  // absolute path under MAP_PAYLOADS_ROOT; SEG/ SR/ SC/ are written here
+  string output_path = 3;  // absolute path under MAP_PAYLOADS_ROOT; outputs are written here
 }
 
 message StageTiming {
@@ -44,9 +44,9 @@ message StageTiming {
 }
 
 message StudyResponse {
-  string status = 1;              // "OK" on success
-  double latency_ms = 2;          // end-to-end wall time, ms (admission -> egress)
-  repeated StageTiming stages = 3; // per-stage timings (per-study collector take())
-  string stage_at_failure = 4;    // set only when status != "OK"
-  string detail = 5;              // human-readable failure detail
+  string status = 1;               // "OK" on success
+  double latency_ms = 2;           // end-to-end wall time, ms (admission -> egress)
+  repeated StageTiming stages = 3; // per-stage timings
+  string stage_at_failure = 4;     // set only when status != "OK"
+  string detail = 5;               // human-readable failure detail
 }

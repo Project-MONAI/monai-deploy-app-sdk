@@ -752,7 +752,8 @@ class PostprocessOperator(Operator):
             record["label_counts"] = counts
             record["voxel_volume_mm3"] = voxel_volume
             StudyTimingCollector.record(self.fragment, record)
-            self._logger.info("timing: %s", json.dumps(record))
+            if timing._enabled:
+                self._logger.info("timing: %s", json.dumps(record))
             self._logger.info("result text: %s", result_text)
 
             # SC side output: reference-parity overlay .dcm in the temp dir.

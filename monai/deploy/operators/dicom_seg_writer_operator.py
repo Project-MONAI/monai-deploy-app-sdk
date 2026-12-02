@@ -190,6 +190,7 @@ class DICOMSegmentationWriterOperator(Operator):
         model_info: Optional[ModelInfo] = None,
         custom_tags: Optional[Dict[str, str]] = None,
         omit_empty_frames: bool = True,
+        input_array_layout: Optional[str] = None,
         **kwargs,
     ):
         """Instantiates the DICOM Seg Writer instance with optional list of segment label strings.
@@ -217,8 +218,22 @@ class DICOMSegmentationWriterOperator(Operator):
             omit_empty_frames: bool, optional
                 Whether to omit frames that contain no segmented pixels from the output segmentation.
                 Defaults to True, same as the underlying lib API.
+            input_array_layout: Optional[str], optional
+                Explicit spatial layout of the segmentation array emitted by the app:
+                "whd" = (W, H, D) i.e. (width, height, depth) = (col, row, slice),
+                "dhw" = (D, H, W) i.e. (slice, row, col) (frame-major).
+                When set, this declaration is AUTHORITATIVE and the shape-based
+                heuristic in _to_highdicom_frame_major is bypassed. This is required
+                for cubic or in-plane-square source series, where the heuristic
+                cannot distinguish the layouts by shape and will transpose the
+                in-plane axes incorrectly (CCHMC v3.6 geometry finding).
+                When None (default), the legacy heuristic runs unchanged, so
+                existing apps are unaffected.
         """
 
+        if input_array_layout is not None and input_array_layout not in ("whd", "dhw"):
+            raise ValueError(f"input_array_layout must be 'whd' or 'dhw', got {input_array_layout!r}")
+        self._input_array_layout = input_array_layout
         self._seg_descs = [sd.to_segment_description(n) for n, sd in enumerate(segment_descriptions, 1)]
         self._custom_tags = custom_tags
         self._omit_empty_frames = omit_empty_frames
@@ -310,6 +325,57 @@ class DICOMSegmentationWriterOperator(Operator):
             self.create_dicom_seg(seg_image_numpy, dicom_series, output_dir)
             break
 
+    def _normalize_explicit_layout(self, arr: np.ndarray) -> np.ndarray:
+        if self._input_array_layout == "whd":
+            if arr.ndim == 4 and arr.shape[0] == 1:
+                arr = arr[0]
+            if arr.ndim not in (3, 4):
+                raise ValueError(
+                    f"input_array_layout={self._input_array_layout!r} requires a 3D or 4D array, got ndim={arr.ndim}"
+                )
+            axes = (2, 1, 0) if arr.ndim == 3 else (2, 1, 0, arr.ndim - 1)
+            return np.transpose(arr, axes)
+        if arr.ndim in (3, 4):
+            return arr
+        raise ValueError(
+            f"input_array_layout={self._input_array_layout!r} requires a 3D or 4D array, got ndim={arr.ndim}"
+        )
+
+    def _to_highdicom_frame_major(self, image: np.ndarray, dicom_series: DICOMSeries) -> np.ndarray:
+        """Normalize a segmentation array to highdicom's expected layout.
+
+        highdicom >= 0.28 expects (num_planes, rows, cols[, channels]); apps
+        typically emit channel-first (1, rows, cols, slices) or rows-first
+        (rows, cols, slices) arrays, which older highdicom accepted directly.
+        Without this normalization, 3D volumes with slices != rows crash the
+        Segmentation constructor with a plane_positions/pixel_measures error.
+
+        Layout disambiguation: the shape-based heuristic below is ambiguous for
+        cubic or in-plane-square source series (every axis permutation has the
+        same shape). Apps whose source series may be square in-plane must pass
+        ``input_array_layout`` at construction; the declared layout is then
+        authoritative and the heuristic is skipped entirely. When the layout is
+        not declared, the legacy heuristic runs unchanged (existing apps keep
+        their current behavior).
+        """
+        arr = np.asarray(image)
+        if self._input_array_layout is not None:
+            return self._normalize_explicit_layout(arr)
+        sop_instances = dicom_series.get_sop_instances()
+        num_frames = len(sop_instances)
+        src0 = sop_instances[0].get_native_sop_instance()
+        rows, cols = src0.Rows, src0.Columns
+        if arr.ndim == 4 and arr.shape[0] == 1 and num_frames != 1:
+            arr = arr[0]
+        if (
+            arr.ndim in (3, 4)
+            and arr.shape[:3] != (num_frames, rows, cols)
+            and arr.shape[:3] == (rows, cols, num_frames)
+        ):
+            axes = (2, 0, 1) if arr.ndim == 3 else (2, 0, 1, 3)
+            arr = np.transpose(arr, axes)
+        return arr
+
     def create_dicom_seg(self, image: np.ndarray, dicom_series: DICOMSeries, output_dir: Path):
         # Generate SOP instance UID, and use it as dcm file name too
         seg_sop_instance_uid = hd.UID()  # generate_uid() can be used too.
@@ -318,6 +384,7 @@ class DICOMSegmentationWriterOperator(Operator):
         output_path = output_dir / f"{seg_sop_instance_uid}{DICOMSegmentationWriterOperator.DCM_EXTENSION}"
 
         dicom_dataset_list = [i.get_native_sop_instance() for i in dicom_series.get_sop_instances()]
+        image = self._to_highdicom_frame_major(image, dicom_series)
 
         try:
             version_str = get_sdk_semver()  # SDK Version

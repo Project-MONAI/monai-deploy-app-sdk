@@ -74,7 +74,7 @@ class DICOMDataLoaderOperator(Operator):
 
         self._logger = logging.getLogger("{}.{}".format(__name__, type(self).__name__))
         self._must_load = must_load
-        self.input_path = input_folder
+        self.input_path = Path(input_folder)
         self.index = 0
         self.input_name = "input_folder"
         self.output_name = (
