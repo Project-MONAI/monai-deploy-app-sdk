@@ -116,6 +116,37 @@ class _MapServiceServicer(map_service_pb2_grpc.MapServiceServicer):
                 )
         return resp
 
+    def _reserve_uid(self, ctx: StudyContext, abort_fn: Callable[[Any, str], None]) -> bool:
+        with self._ingress._lock:
+            if ctx.study_uid in self._ingress._pending_uids:
+                abort_fn(grpc.StatusCode.ALREADY_EXISTS, f"study {ctx.study_uid!r} already in flight or queued")
+            if self._ingress.queue.full():
+                abort_fn(
+                    grpc.StatusCode.RESOURCE_EXHAUSTED, f"study queue full (depth={STATE.queue_capacity}); retry later"
+                )
+            self._ingress._pending_uids.add(ctx.study_uid)
+        return True
+
+    def _enqueue_entry(self, ctx: StudyContext, abort_fn: Callable[[Any, str], None]) -> StudyEntry:
+        entry = StudyEntry(ctx=ctx, done_event=threading.Event())
+        with self._ingress._lock:
+            if self._ingress.queue.full():
+                purge_study_scratch(ctx.scratch_path)
+                abort_fn(
+                    grpc.StatusCode.RESOURCE_EXHAUSTED, f"study queue full (depth={STATE.queue_capacity}); retry later"
+                )
+            try:
+                self._ingress._entries[ctx.study_uid] = entry
+                self._ingress.queue.put_nowait(entry)
+            except pyqueue.Full:
+                self._ingress._entries.pop(ctx.study_uid, None)
+                purge_study_scratch(ctx.scratch_path)
+                abort_fn(
+                    grpc.StatusCode.RESOURCE_EXHAUSTED, f"study queue full (depth={STATE.queue_capacity}); retry later"
+                )
+            STATE.set_queue_depth(self._ingress.queue.qsize())
+        return entry
+
     def ProcessStudy(self, request: Any, context: Any) -> Any:  # noqa: N802 - gRPC method name
         ctx: Optional[StudyContext] = None
         entry: Optional[StudyEntry] = None
@@ -138,20 +169,7 @@ class _MapServiceServicer(map_service_pb2_grpc.MapServiceServicer):
                 return None
 
             assert ctx is not None
-
-            with self._ingress._lock:
-                if ctx.study_uid in self._ingress._pending_uids:
-                    _abort(
-                        grpc.StatusCode.ALREADY_EXISTS,
-                        f"study {ctx.study_uid!r} already in flight or queued",
-                    )
-                if self._ingress.queue.full():
-                    _abort(
-                        grpc.StatusCode.RESOURCE_EXHAUSTED,
-                        f"study queue full (depth={STATE.queue_capacity}); retry later",
-                    )
-                self._ingress._pending_uids.add(ctx.study_uid)
-                reserved = True
+            reserved = self._reserve_uid(ctx, _abort)
 
             try:
                 scratch_path, _ = create_study_scratch(ctx.study_uid)
@@ -169,33 +187,11 @@ class _MapServiceServicer(map_service_pb2_grpc.MapServiceServicer):
                     _abort(budget_err[0], budget_err[1])
                     return None
 
-            # Validate timeout BEFORE admitting/enqueuing so a bad env var never
-            # strands a queued entry.
             timeout = self._ingress._resolve_study_timeout()
+            entry = self._enqueue_entry(ctx, _abort)
+            admitted = True
 
-            entry = StudyEntry(ctx=ctx, done_event=threading.Event())
-            with self._ingress._lock:
-                if self._ingress.queue.full():
-                    purge_study_scratch(ctx.scratch_path)
-                    _abort(
-                        grpc.StatusCode.RESOURCE_EXHAUSTED,
-                        f"study queue full (depth={STATE.queue_capacity}); retry later",
-                    )
-                try:
-                    self._ingress._entries[ctx.study_uid] = entry
-                    self._ingress.queue.put_nowait(entry)
-                    admitted = True
-                except pyqueue.Full:
-                    self._ingress._entries.pop(ctx.study_uid, None)
-                    purge_study_scratch(ctx.scratch_path)
-                    _abort(
-                        grpc.StatusCode.RESOURCE_EXHAUSTED,
-                        f"study queue full (depth={STATE.queue_capacity}); retry later",
-                    )
-                STATE.set_queue_depth(self._ingress.queue.qsize())
-
-            finished = entry.done_event.wait(timeout=timeout)
-            if not finished:
+            if not entry.done_event.wait(timeout=timeout):
                 entry.timed_out = True
                 entry.error = (grpc.StatusCode.DEADLINE_EXCEEDED, f"study exceeded {timeout:.0f}s")
 
@@ -208,10 +204,6 @@ class _MapServiceServicer(map_service_pb2_grpc.MapServiceServicer):
                 raise
             context.abort(grpc.StatusCode.UNKNOWN, f"internal handler error: {type(exc).__name__}: {exc}")
         finally:
-            # For admitted studies, finalization (Egress._finalize or
-            # GrpcIngressOperator._finalize_entry) is the sole owner of
-            # _pending_uids release — never discard unconditionally here or a
-            # returning handler could delete a newer retry's reservation.
             if reserved and not admitted and ctx is not None:
                 if ctx.scratch_path:
                     purge_study_scratch(ctx.scratch_path)
@@ -266,6 +258,8 @@ class GrpcIngressOperator(_OperatorBase):  # type: ignore[valid-type, misc]
         start_server: When ``False``, skip binding gRPC / starting admitter thread (useful in unit tests).
     """
 
+    OUTPUT_PORT: str = "dicom_study_list"
+
     def __init__(
         self,
         fragment: Any,
@@ -280,7 +274,6 @@ class GrpcIngressOperator(_OperatorBase):  # type: ignore[valid-type, misc]
         post_load_validator: Optional[PostLoadValidatorFn] = None,
         model_info_provider: Optional[ModelInfoProviderFn] = None,
         study_loader: Optional[StudyLoaderFn] = None,
-        output_port: str = "dicom_study_list",
         start_server: bool = True,
     ) -> None:
         self._logger = logging.getLogger(f"{__name__}.{type(self).__name__}")
@@ -297,7 +290,7 @@ class GrpcIngressOperator(_OperatorBase):  # type: ignore[valid-type, misc]
         self._post_load_validator = post_load_validator
         self._model_info_provider = model_info_provider
         self._study_loader: StudyLoaderFn = study_loader or _load_dicom_studies
-        self._output_port = output_port
+        self._output_port = self.OUTPUT_PORT
 
         self._lock = threading.Lock()
         self._pending_uids: Set[str] = set()
@@ -453,8 +446,10 @@ class GrpcIngressOperator(_OperatorBase):  # type: ignore[valid-type, misc]
                 self._finalize_entry(ctx, ok=False)
                 return
 
-        op_output.emit(studies, self._output_port)
+        # Park BEFORE emitting so a fast downstream finish + next-study wake
+        # cannot have its EVENT_DONE overwritten by a late _repark().
         self._repark()
+        op_output.emit(studies, self._output_port)
 
     def _repark(self) -> None:
         if self.condition is not None and AsynchronousEventState is not None:
@@ -506,8 +501,7 @@ class GrpcIngressOperator(_OperatorBase):  # type: ignore[valid-type, misc]
             if serve_release.GUARD is not None:
                 serve_release.GUARD.forget(entry)
 
-    def _validate(self, req: Any) -> Tuple[Optional[StudyContext], Optional[Tuple[Any, str]]]:
-        """Pure-CPU fail-fast validation before enqueue."""
+    def _validate_paths(self, req: Any) -> Tuple[Optional[Tuple[Path, Path]], Optional[Tuple[Any, str]]]:
         for fname in ("study_uid", "input_path", "output_path"):
             if not getattr(req, fname, ""):
                 return None, (grpc.StatusCode.INVALID_ARGUMENT, f"missing field: {fname}")
@@ -537,6 +531,15 @@ class GrpcIngressOperator(_OperatorBase):  # type: ignore[valid-type, misc]
             return None, (grpc.StatusCode.INVALID_ARGUMENT, "input_path does not exist")
         if p_out.exists() and not p_out.is_dir():
             return None, (grpc.StatusCode.INVALID_ARGUMENT, "output_path exists and is a file, not a directory")
+        return (p_in, p_out), None
+
+    def _validate(self, req: Any) -> Tuple[Optional[StudyContext], Optional[Tuple[Any, str]]]:
+        """Pure-CPU fail-fast validation before enqueue."""
+        paths, err = self._validate_paths(req)
+        if err is not None:
+            return None, err
+        assert paths is not None
+        p_in, p_out = paths
 
         dcm_files = sorted(f for f in p_in.rglob("*") if f.suffix.lower() in (".dcm", ".dicom"))
         if not dcm_files:
