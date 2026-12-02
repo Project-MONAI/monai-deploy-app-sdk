@@ -74,7 +74,7 @@ class ReArmingCountCondition(_HoloscanCondition):  # type: ignore[valid-type, mi
         self._count = count
         self._input_ports = ports
         if _HoloscanCondition is not object:
-            super().__init__(fragment, name=name)
+            super().__init__(fragment, name=name)  # pytype: disable=wrong-arg-count
 
     def _pending(self, port: str) -> int:
         """Return pending message count (front + back buffers) on ``port``."""

@@ -316,9 +316,9 @@ class GrpcIngressOperator(_OperatorBase):  # type: ignore[valid-type, misc]
         self._admitter: Optional[threading.Thread] = None
 
         if _OperatorBase is not object and self.condition is not None:
-            super().__init__(fragment, self.condition, name=name)
+            super().__init__(fragment, self.condition, name=name)  # pytype: disable=wrong-arg-count
         elif _OperatorBase is not object:
-            super().__init__(fragment, name=name)
+            super().__init__(fragment, name=name)  # pytype: disable=wrong-arg-count
 
         if start_server:
             self.start_server()

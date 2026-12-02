@@ -100,7 +100,7 @@ class EgressOperator(_OperatorBase):  # type: ignore[valid-type, misc]
         self._fragment_ref = fragment
 
         if _OperatorBase is not object:
-            super().__init__(fragment, name=name)
+            super().__init__(fragment, name=name)  # pytype: disable=wrong-arg-count
 
     @property
     def done_ports(self) -> Dict[str, str]:
