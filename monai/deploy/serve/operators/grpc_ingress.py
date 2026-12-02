@@ -322,8 +322,10 @@ class GrpcIngressOperator(_OperatorBase):  # type: ignore[valid-type, misc]
             val = float(raw)
         except ValueError as exc:
             raise ValueError(f"MAP_GRPC_STUDY_TIMEOUT must be a positive finite number, got {raw!r}") from exc
-        if not math.isfinite(val) or val <= 0:
-            raise ValueError(f"MAP_GRPC_STUDY_TIMEOUT must be a positive finite number, got {raw!r}")
+        if not math.isfinite(val) or val <= 0 or val > threading.TIMEOUT_MAX:
+            raise ValueError(
+                f"MAP_GRPC_STUDY_TIMEOUT must be a positive finite number <= {threading.TIMEOUT_MAX}, got {raw!r}"
+            )
         return val
 
     def start_server(self) -> int:
