@@ -609,3 +609,72 @@ def test_daemon_crash_recovery_rebinds_and_serves_rpc(tmp_path):
     assert attempts["n"] == 2
     assert rpc_result["status"] == "OK"
     assert (out_dir / "SEG" / "seg.dcm").is_file()
+
+
+def test_expired_queued_study_is_skipped_without_running_pipeline(tmp_path, monkeypatch):
+    payloads = tmp_path / "payloads"
+    for uid in ("S-HOLD", "S-EXPIRE", "S-AFTER"):
+        _make_synthetic_dicom(payloads / f"in_{uid}", study_id=uid)
+
+    entered = threading.Event()
+    release = threading.Event()
+    ran_uids: List[str] = []
+
+    def _track(ctx):
+        if ctx is not None:
+            ran_uids.append(ctx.study_uid)
+            if ctx.study_uid == "S-HOLD":
+                entered.set()
+                release.wait(timeout=5.0)
+
+    harness = _LoopbackHarness(
+        payloads,
+        done_ports={"seg_done": "write_seg"},
+        queue_depth=2,
+        compute_hook=_track,
+    )
+    try:
+        pool = ThreadPoolExecutor(max_workers=2)
+        monkeypatch.setenv("MAP_GRPC_STUDY_TIMEOUT", "5")
+        fut_hold = pool.submit(
+            harness.stub.ProcessStudy,
+            map_service_pb2.StudyRequest(
+                study_uid="S-HOLD",
+                input_path=str(payloads / "in_S-HOLD"),
+                output_path=str(payloads / "out_S-HOLD"),
+            ),
+        )
+        assert entered.wait(timeout=5.0)
+
+        # Queue S-EXPIRE with a very short timeout so it expires while still queued
+        monkeypatch.setenv("MAP_GRPC_STUDY_TIMEOUT", "0.1")
+        with pytest.raises(grpc.RpcError) as exc_exp:
+            harness.stub.ProcessStudy(
+                map_service_pb2.StudyRequest(
+                    study_uid="S-EXPIRE",
+                    input_path=str(payloads / "in_S-EXPIRE"),
+                    output_path=str(payloads / "out_S-EXPIRE"),
+                )
+            )
+        assert exc_exp.value.code() == grpc.StatusCode.DEADLINE_EXCEEDED
+
+        # Release S-HOLD -> S-EXPIRE must be skipped (never enter compute) and S-AFTER runs cleanly
+        release.set()
+        assert fut_hold.result(timeout=5.0).status == "OK"
+        pool.shutdown(wait=True)
+
+        monkeypatch.setenv("MAP_GRPC_STUDY_TIMEOUT", "5")
+        resp = harness.stub.ProcessStudy(
+            map_service_pb2.StudyRequest(
+                study_uid="S-AFTER",
+                input_path=str(payloads / "in_S-AFTER"),
+                output_path=str(payloads / "out_S-AFTER"),
+            )
+        )
+        assert resp.status == "OK"
+        assert ran_uids == ["S-HOLD", "S-AFTER"]
+        assert not (payloads / "out_S-EXPIRE").exists()
+        assert STATE.status == IDLE
+    finally:
+        release.set()
+        harness.close()

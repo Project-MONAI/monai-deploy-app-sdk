@@ -192,7 +192,8 @@ class _MapServiceServicer(map_service_pb2_grpc.MapServiceServicer):
             admitted = True
 
             if not entry.done_event.wait(timeout=timeout):
-                entry.timed_out = True
+                with self._ingress._lock:
+                    entry.timed_out = True
                 entry.error = (grpc.StatusCode.DEADLINE_EXCEEDED, f"study exceeded {timeout:.0f}s")
 
             if entry.error is not None:
@@ -487,6 +488,18 @@ class GrpcIngressOperator(_OperatorBase):  # type: ignore[valid-type, misc]
         if entry is not None:
             entry.done_event.set()
 
+    def _discard_expired_queued_entry(self, entry: StudyEntry) -> None:
+        """Clean up a queued study that timed out before reaching the graph."""
+        discard_stage(stage_dir_for(entry.ctx.output_path, entry.ctx.study_uid))
+        purge_study_scratch(entry.ctx.scratch_path)
+        with self._lock:
+            if self._entries.get(entry.ctx.study_uid) is entry:
+                self._entries.pop(entry.ctx.study_uid, None)
+            self._pending_uids.discard(entry.ctx.study_uid)
+            STATE.set_queue_depth(self.queue.qsize())
+        entry.done_event.set()
+        self._logger.info("grpc_ingress: skipped expired queued study %s", entry.ctx.study_uid)
+
     def _admitter_loop(self) -> None:
         while not self._stop_event.is_set():
             try:
@@ -494,7 +507,16 @@ class GrpcIngressOperator(_OperatorBase):  # type: ignore[valid-type, misc]
             except pyqueue.Empty:
                 continue
             with self._lock:
-                self._in_flight = entry
+                if self._stop_event.is_set():
+                    break
+                if entry.timed_out:
+                    expired = True
+                else:
+                    expired = False
+                    self._in_flight = entry
+            if expired:
+                self._discard_expired_queued_entry(entry)
+                continue
             set_current(entry.ctx)
             STATE.begin_study(entry.ctx.study_uid)
             if serve_release.GUARD is not None:
