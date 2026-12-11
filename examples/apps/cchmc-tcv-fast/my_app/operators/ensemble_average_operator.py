@@ -437,4 +437,5 @@ class EnsembleAverageOperator(Operator):
             record["n_configs"] = len(tensors)
             record["averaged_shape"] = list(averaged.shape)
             StudyTimingCollector.record(self.fragment, record)
-            self._logger.info("timing: %s", json.dumps(record))
+            if timing._enabled:
+                self._logger.info("timing: %s", json.dumps(record))

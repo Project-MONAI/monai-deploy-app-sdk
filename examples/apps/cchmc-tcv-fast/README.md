@@ -187,13 +187,24 @@ docker run -d --name tcv-serve \
   bounded FIFO (capacity 4). Typed rejections: `INVALID_ARGUMENT`,
   `ALREADY_EXISTS` (same uid in-flight/queued), `RESOURCE_EXHAUSTED`
   (queue full / scratch space), `INTERNAL` + `stage_at_failure`.
-  Response carries `stages[]` + `latency_ms`.
+  Response carries `latency_ms` (and per-stage `stages[]` when `MAP_DEBUG_TIMING=1` is set).
+- **Powered by `monai.deploy.serve`:** gRPC protocol (`monai/deploy/serve/proto/map_service.proto`),
+  daemon supervision, scratch isolation, and atomic publish come from the core SDK's
+  optional `[serve]` submodule (`pip install "monai-deploy-app-sdk[serve]"`).
 - **Scratch:** per-study private dir (`$MAP_SCRATCH_ROOT`, default a 0700
   tempdir; point it at a `--shm-size` tmpfs mount for RAM-backed scratch);
   deterministic purge on success, fault, and rejection (RESIDUE = 0).
 - **Kill safety:** SIGKILL mid-write → **0 files at the final output path**
   (atomic staging-then-rename at egress); re-submitting the killed uid
   republishes idempotently after a restart.
+- **Timeout (`DEADLINE_EXCEEDED`) retries:** if a queued study expires before
+  entering the pipeline, it is skipped cleanly. If an *already-running* study
+  times out, the active pipeline still drains to completion and publishes on
+  success (while `study_uid` stays reserved, returning `ALREADY_EXISTS` to
+  immediate retries). Before retrying to the same `output_path`, poll
+  `CheckHealth` until `status == "IDLE"` (or `in_flight_study_uid != study_uid`)
+  and check whether `output_path` was already published; if not, re-submit
+  (`publish_study` atomically replaces any prior output).
 
 ---
 

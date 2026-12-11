@@ -1025,4 +1025,5 @@ class PreprocessOperator(Operator):
                 record["lowres_seg"] = True
                 record["lowres_seg_shape"] = list(lowres_seg.shape)
             StudyTimingCollector.record(self.fragment, record)
-            self._logger.info("timing: %s", json.dumps(record))
+            if timing._enabled:
+                self._logger.info("timing: %s", json.dumps(record))

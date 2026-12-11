@@ -102,6 +102,7 @@ try:  # package-style import (my_app.*)
         StudyTimingCollector,
         get_study_id,
         nvtx_range,
+        timing_enabled,
     )
 except ImportError:  # flat import (my_app dir on sys.path, as the app runner provides)
     from config import find_jsonpkls_dir, load_inference_params, resolve_run_model_list
@@ -118,6 +119,7 @@ except ImportError:  # flat import (my_app dir on sys.path, as the app runner pr
         StudyTimingCollector,
         get_study_id,
         nvtx_range,
+        timing_enabled,
     )
 
 # output_labels: which segmentations are desired in the DICOM SEG / SR / SC
@@ -193,9 +195,14 @@ def _validate_cascade_producers(run_list: List[str], plans: Any) -> None:
 
 
 def timed_writer_compute(operator, base_class, name, op_input, op_output, context):
-    """Shared compute wrapper for the timed writer subclasses: NVTX range +
-    a structured timing record around the unmodified SDK
-    writer compute (subclassed, never edited)."""
+    """Shared compute wrapper for the timed writer subclasses.
+
+    When ``MAP_DEBUG_TIMING=1`` is set, wraps the SDK writer in an NVTX range
+    and records structured timing; otherwise calls ``base_class.compute``
+    directly with zero timing/JSON overhead.
+    """
+    if not timing_enabled():
+        return base_class.compute(operator, op_input, op_output, context)
     with nvtx_range(name):
         timing = GpuTiming(name)
         timing.start()
@@ -822,26 +829,41 @@ class TCVNNUnetFastApp(Application):
         import json as _json
         from pathlib import Path as _Path
 
+        import grpc as _grpc
+        import pydicom as _pydicom
+
+        from monai.deploy.serve import STATE as _STATE
+        from monai.deploy.serve import nvml_free_vram_bytes as _nvml_free_vram_bytes
+        from monai.deploy.serve import nvml_memory_info as _nvml_memory_info
+        from monai.deploy.serve.operators import EgressOperator as _EgressOperator
+        from monai.deploy.serve.operators import GrpcIngressOperator as _GrpcIngressOperator
+
         try:  # package-style
-            from my_app.operators.egress_operator import EgressOperator as _EgressOperator
-            from my_app.operators.grpc_ingress_operator import GrpcIngressOperator as _GrpcIngressOperator
-            from my_app.serve_state import STATE as _STATE
+            from my_app.mem_budget import check_study_budget as _check_study_budget
+            from my_app.model_registry import models as _registry_models
+            from my_app.model_registry import register as _register_models
+            from my_app.operators.gpu_util import StudyTimingCollector as _StudyTimingCollector
             from my_app.serve_writers import ServePostprocessOperator as _ServePostprocessOperator
             from my_app.serve_writers import ServeTimedDICOMSCWriterOperator as _ServeTimedDICOMSCWriterOperator
             from my_app.serve_writers import (
                 ServeTimedDICOMSegmentationWriterOperator as _ServeTimedDICOMSegmentationWriterOperator,
             )
             from my_app.serve_writers import ServeTimedDICOMTextSRWriterOperator as _ServeTimedDICOMTextSRWriterOperator
+            from my_app.study_vram import StudyShapeError as _StudyShapeError
+            from my_app.study_vram import estimate_study_peak_mib as _estimate_study_peak_mib
         except ImportError:  # flat (my_app dir on sys.path)
-            from operators.egress_operator import EgressOperator as _EgressOperator
-            from operators.grpc_ingress_operator import GrpcIngressOperator as _GrpcIngressOperator
-            from serve_state import STATE as _STATE
+            from mem_budget import check_study_budget as _check_study_budget
+            from model_registry import models as _registry_models
+            from model_registry import register as _register_models
+            from operators.gpu_util import StudyTimingCollector as _StudyTimingCollector
             from serve_writers import ServePostprocessOperator as _ServePostprocessOperator
             from serve_writers import ServeTimedDICOMSCWriterOperator as _ServeTimedDICOMSCWriterOperator
             from serve_writers import (
                 ServeTimedDICOMSegmentationWriterOperator as _ServeTimedDICOMSegmentationWriterOperator,
             )
             from serve_writers import ServeTimedDICOMTextSRWriterOperator as _ServeTimedDICOMTextSRWriterOperator
+            from study_vram import StudyShapeError as _StudyShapeError
+            from study_vram import estimate_study_peak_mib as _estimate_study_peak_mib
 
         self._logger.info("Begin _compose_serve")
 
@@ -877,21 +899,57 @@ class TCVNNUnetFastApp(Application):
         plan = self._compute_budget_plan(model_path, list(run_list))
         self._logger.info("memory_budget: %s", _json.dumps(asdict(plan)))
 
-        # --- I/O edges (the ONLY serve differences vs batch) ---
-        # Ingress replaces the batch DICOMDataLoaderOperator position:
-        # hosts the gRPC server in-graph, admits exactly one study at a
-        # time, and emits the same dicom_study_list message downstream.
-        # / : the per-RPC admission gate receives the SAME
-        # per-config budget mappings the compose-time plan used, so it can
-        # recompute the study budget against live free VRAM at every
-        # ProcessStudy admission (shape term = median upper bound; live
-        # term = pynvml free bytes).
+        # --- I/O edges (powered by monai.deploy.serve with TCV hooks) ---
+        _budget_cfgs = self._budget_cfgs(model_path, list(run_list))
+        _budget_state = {"headroom_mib": None}
+
+        def _tcv_ct_preflight(_ctx, dcm_files):
+            for f in dcm_files:
+                try:
+                    dsf = _pydicom.dcmread(f, stop_before_pixels=True)
+                except Exception:  # noqa: BLE001 - skip unreadable instance
+                    continue
+                if "CT" in str(getattr(dsf, "Modality", "")).upper():
+                    return None
+            return (
+                _grpc.StatusCode.INVALID_ARGUMENT,
+                "no CT series found (series selector requires CT modality)",
+            )
+
+        def _tcv_budget_validator(ctx):
+            if not _budget_cfgs:
+                return None
+            free_vram = _nvml_free_vram_bytes()
+            if free_vram is None:
+                return None
+            study_peak_mib = None
+            try:
+                est, _detail = _estimate_study_peak_mib(ctx.input_path, model_path, list(run_list))
+                study_peak_mib = est
+            except _StudyShapeError as exc:
+                self._logger.warning(
+                    "budget_check uid=%s: shape estimate unavailable (%s); using plans-median fallback",
+                    ctx.study_uid,
+                    exc,
+                )
+            ok, detail = _check_study_budget(
+                _budget_cfgs,
+                free_vram_bytes=int(free_vram),
+                study_peak_mib=study_peak_mib,
+                headroom_mib=_budget_state["headroom_mib"],
+            )
+            if ok:
+                self._logger.info("budget_check uid=%s: %s", ctx.study_uid, detail)
+                return None
+            self._logger.info("budget_check REJECT uid=%s: %s", ctx.study_uid, detail)
+            return (_grpc.StatusCode.RESOURCE_EXHAUSTED, detail)
+
         ingress = _GrpcIngressOperator(
             self,
             name="grpc_ingress",
-            budget_cfgs=self._budget_cfgs(model_path, list(run_list)),
-            budget_model_path=model_path,
-            budget_run_list=list(run_list),
+            preflight_validator=_tcv_ct_preflight,
+            budget_validator=_tcv_budget_validator,
+            model_info_provider=_registry_models,
         )
 
         series_selector_op = DICOMSeriesSelectorOperator(
@@ -922,12 +980,6 @@ class TCVNNUnetFastApp(Application):
         # --- Middle: verbatim from the batch compose ---
         # Serve mode only — publish model_load records to the
         # CheckHealth registry. Batch path never reaches here.
-        try:
-            from my_app.model_registry import models as _registry_models
-            from my_app.model_registry import register as _register_models
-        except ImportError:
-            from model_registry import models as _registry_models
-            from model_registry import register as _register_models
         self._model_load_hook = _register_models
         _validate_cascade_producers(list(run_list), plans)
         aux_prev_map = _auxiliary_prev_stages(list(run_list), plans)
@@ -1058,7 +1110,13 @@ class TCVNNUnetFastApp(Application):
             name="dicom_sc_writer",
         )
 
-        egress = _EgressOperator(self, ingress, name="egress")
+        egress = _EgressOperator(
+            self,
+            ingress,
+            done_ports={"seg_done": "write_seg", "sr_done": "write_sr", "sc_done": "write_sc"},
+            timing_collector_fn=_StudyTimingCollector.take,
+            name="egress",
+        )
 
         # --- DAG wiring (identical to batch) ---
         self.add_flow(ingress, series_selector_op, {("dicom_study_list", "dicom_study_list")})
@@ -1109,30 +1167,21 @@ class TCVNNUnetFastApp(Application):
         # reuse). NVML index follows CUDA_VISIBLE_DEVICES (F2 fix).
         # On pynvml failure the headroom stays None and the per-RPC gate
         # falls back to the plans-median flat estimate.
-        try:
-            from my_app.study_vram import nvml_device_index
-        except ImportError:  # flat
-            from study_vram import nvml_device_index
-
-        try:
-            import pynvml
-
-            pynvml.nvmlInit()
-            _mem = pynvml.nvmlDeviceGetMemoryInfo(pynvml.nvmlDeviceGetHandleByIndex(nvml_device_index()))
+        _mem_info = _nvml_memory_info()
+        if _mem_info is not None:
+            _total_b, _used_b, _ = _mem_info
             _slack_mb = int(os.environ.get("BUDGET_CEILING_SLACK_MB", "512"))
-            ingress.budget_headroom_mib = (_mem.total - _mem.used) / 2**20 - _slack_mb
+            _budget_state["headroom_mib"] = (_total_b - _used_b) / 2**20 - _slack_mb
             self._logger.info(
-                "budget_ceiling: total=%.0f MiB startup_used=%.0f MiB slack=%d MiB -> headroom=%.0f MiB (index %d)",
-                _mem.total / 2**20,
-                _mem.used / 2**20,
+                "budget_ceiling: total=%.0f MiB startup_used=%.0f MiB slack=%d MiB -> headroom=%.0f MiB (device=%s)",
+                _total_b / 2**20,
+                _used_b / 2**20,
                 _slack_mb,
-                ingress.budget_headroom_mib,
-                nvml_device_index(),
+                _budget_state["headroom_mib"],
+                os.environ.get("CUDA_VISIBLE_DEVICES", "0"),
             )
-        except Exception as exc:  # noqa: BLE001 - gate degrades to flat estimate
-            self._logger.warning(
-                "budget_ceiling: pynvml unavailable (%s); per-RPC gate uses plans-median fallback", exc
-            )
+        else:
+            self._logger.warning("budget_ceiling: pynvml unavailable; per-RPC gate uses plans-median fallback")
 
         if os.environ.get("HOLOSCAN_CONCURRENT_FRAGMENTS", "1") != "0":
             self.scheduler(EventBasedScheduler(self, worker_thread_number=5, name="concurrent"))

@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import os
 import time
 from datetime import datetime, timezone
 from typing import Any, Dict, Iterator, List, Optional
@@ -32,12 +33,26 @@ import torch
 __all__ = [
     "assert_cuda_available",
     "assert_on_gpu",
+    "timing_enabled",
     "nvtx_range",
     "GpuTiming",
     "set_study_id",
     "get_study_id",
     "StudyTimingCollector",
 ]
+
+_TIMING_TRUE = frozenset({"1", "true", "yes", "on"})
+
+
+def timing_enabled() -> bool:
+    """Return True only when debug timing/NVTX instrumentation is opted in.
+
+    Controlled by ``MAP_DEBUG_TIMING=1`` (default OFF so production runs
+    skip NVTX range push/pop, ISO timestamp formatting, and per-stage JSON
+    timing log serialization).
+    """
+    return os.environ.get("MAP_DEBUG_TIMING", "").strip().lower() in _TIMING_TRUE
+
 
 # Per-fragment study identity. The DAG carries no explicit study-uid input on
 # every edge, and holoscan 4.2's Python API exposes no compute-context user
@@ -110,12 +125,11 @@ def assert_on_gpu(tensor: torch.Tensor) -> torch.Tensor:
 
 @contextlib.contextmanager
 def nvtx_range(name: str) -> Iterator[None]:
-    """Push/pop an NVTX range so the span shows up in Nsight traces.
+    """Push/pop an NVTX range when ``MAP_DEBUG_TIMING=1`` and CUDA is available.
 
-    When no CUDA device is present the range is a no-op (the device guards
-    above raise at the boundaries where it matters).
+    Default OFF (no-op) so production runs incur zero NVTX overhead.
     """
-    if torch.cuda.is_available():
+    if timing_enabled() and torch.cuda.is_available():
         torch.cuda.nvtx.range_push(name)
         try:
             yield
@@ -143,8 +157,9 @@ class GpuTiming:
     record's owner (e.g. the DICOM Image metadata) before logging.
     """
 
-    def __init__(self, label: str = "stage"):
+    def __init__(self, label: str = "stage", enabled: Optional[bool] = None):
         self.label = label
+        self._enabled = timing_enabled() if enabled is None else bool(enabled)
         self._start_ns: Optional[int] = None
         self.record: Optional[Dict[str, Any]] = None
 
@@ -153,12 +168,25 @@ class GpuTiming:
         return datetime.fromtimestamp(ns / 1e9, tz=timezone.utc).isoformat()
 
     def start(self) -> "GpuTiming":
-        """Mark the start instant (monotonic, nanoseconds)."""
-        self._start_ns = time.time_ns()
+        """Mark the start instant when debug timing is enabled."""
+        if self._enabled:
+            self._start_ns = time.time_ns()
         return self
 
     def stop(self) -> Dict[str, Any]:
-        """Mark the end instant and return the JSON-serializable record."""
+        """Mark the end instant and return the JSON-serializable record.
+
+        When debug timing is disabled, returns a minimal zero-cost record
+        without calling ``time.time_ns()`` or formatting UTC ISO strings.
+        """
+        if not self._enabled:
+            self.record = {
+                "operator": self.label,
+                "label": self.label,
+                "study": "unknown",
+                "duration_ms": 0.0,
+            }
+            return self.record
         end_ns = time.time_ns()
         if self._start_ns is None:
             raise RuntimeError("GpuTiming.stop called before start.")
@@ -197,6 +225,8 @@ class StudyTimingCollector:
 
     @classmethod
     def record(cls, fragment: Any, record: Dict[str, Any]) -> None:
+        if not timing_enabled():
+            return
         cls._records.setdefault(id(_root(fragment)), []).append(dict(record))
 
     @classmethod

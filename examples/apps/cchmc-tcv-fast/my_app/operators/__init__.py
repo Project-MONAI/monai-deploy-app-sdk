@@ -13,7 +13,6 @@
 
 from .dicom_sc_writer_operator import DICOMSCWriterOperator
 from .dicom_series_selector_operator import DICOMSeriesSelectorOperator
-from .egress_operator import EgressOperator
 from .ensemble_average_operator import EnsembleAverageOperator, argmax_to_segmentation, average_probabilities
 from .gpu_util import (
     GpuTiming,
@@ -23,8 +22,8 @@ from .gpu_util import (
     get_study_id,
     nvtx_range,
     set_study_id,
+    timing_enabled,
 )
-from .grpc_ingress_operator import GrpcIngressOperator
 from .postprocess_operator import (
     PostprocessOperator,
     calculate_volume_ml,
@@ -50,8 +49,6 @@ __all__ = [
     "EnsembleAverageOperator",
     "average_probabilities",
     "argmax_to_segmentation",
-    "EgressOperator",
-    "GrpcIngressOperator",
     "PostprocessOperator",
     "load_postprocessing_rules",
     "postprocess_gpu",
@@ -73,4 +70,5 @@ __all__ = [
     "set_study_id",
     "get_study_id",
     "StudyTimingCollector",
+    "timing_enabled",
 ]

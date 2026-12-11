@@ -32,6 +32,8 @@ exclude = '''
   | versioneer.py
   | .+/versioneer.py
   | .+/_version.py
+  | .+_pb2\.py
+  | .+_pb2_grpc\.py
 )
 '''
 
@@ -47,6 +49,8 @@ exclude = [
     'versioneer.py',
     '_version.py',
     '**/_version.py',
+    '**/*_pb2.py',
+    '**/*_pb2_grpc.py',
 ]
 # Space-separated list of files or directories to process.
 inputs = [

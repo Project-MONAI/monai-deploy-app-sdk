@@ -2,24 +2,22 @@
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
 # You may obtain a copy of the License at
-# http://www.apache.org/licenses/LICENSE-2.0
+#     http://www.apache.org/licenses/LICENSE-2.0
 # Unless required by applicable law or agreed to in writing, software
 # distributed under the License is distributed on an "AS IS" BASIS,
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Serve-mode daemon state shared between gRPC threads (writers) and the
-graph (mutators).
+"""Serve-mode daemon state shared between gRPC threads and the graph.
 
 Read by ``CheckHealth`` from gRPC handler threads; mutated by the Ingress
 admitter (begin) and the Egress finalize (end). All access is under one
 lock; ``snapshot`` returns a plain-dict copy so readers never hold the
 lock across a gRPC response.
 
-No ML/GPU-framework imports in this module — CheckHealth must answer fast
-even while a study is BUSY and the accelerator is under load
-(the architecture doc rule 1).
+No ML/GPU-framework or gRPC imports in this module — ``CheckHealth`` must
+answer fast even while a study is BUSY and the accelerator is under load.
 """
 
 from __future__ import annotations
@@ -27,7 +25,7 @@ from __future__ import annotations
 import threading
 from typing import Any, Dict, Optional
 
-__all__ = ["DaemonState", "STATE"]
+__all__ = ["INITIALIZING", "IDLE", "BUSY", "DaemonState", "STATE"]
 
 INITIALIZING = "INITIALIZING"
 IDLE = "IDLE"
@@ -50,21 +48,21 @@ class DaemonState:
         self.queue_depth: int = 0
         self.queue_capacity: int = 4  # overwritten from MAP_GRPC_QUEUE_DEPTH at Ingress init
 
-    # -- transitions (mutators) ------------------------------------------------
-
     def mark_ready(self) -> None:
-        """INITIALIZING -> IDLE. Called once at the END of ``_compose_serve``
-        (models loaded, graph built). Any other transition is a bug."""
+        """Transition ``INITIALIZING -> IDLE``.
+
+        Called once after models are loaded and the graph is built.
+        """
         with self._lock:
             if self.status != INITIALIZING:
                 raise RuntimeError(f"mark_ready from status {self.status!r}; expected {INITIALIZING!r}")
             self.status = IDLE
 
     def begin_study(self, uid: str) -> None:
-        """IDLE -> BUSY, recording the in-flight uid.
+        """Transition ``IDLE -> BUSY``, recording the in-flight study UID.
 
-        Called by the Ingress admitter after ``set_current`` and BEFORE the
-        scheduler wake. Raises when not IDLE (admission must never race).
+        Called by the Ingress admitter after ``set_current`` and before the
+        scheduler wake. Raises when not ``IDLE``.
         """
         with self._lock:
             if self.status != IDLE:
@@ -73,11 +71,10 @@ class DaemonState:
             self.in_flight_study_uid = uid
 
     def end_study(self) -> None:
-        """BUSY -> IDLE, clearing the in-flight uid.
+        """Transition ``BUSY -> IDLE``, clearing the in-flight study UID.
 
-        Called by Egress ``_finalize`` (and the Ingress-side load-failure
-        path) AFTER the study slot is cleared — the slot and STATE must be
-        released before the admitter is unblocked.
+        Called by Egress finalize (and Ingress load-failure cleanup) after the
+        study slot is cleared.
         """
         with self._lock:
             if self.status != BUSY:
@@ -86,12 +83,10 @@ class DaemonState:
             self.in_flight_study_uid = None
 
     def reset(self) -> None:
-        """Return to INITIALIZING so a re-compose can run mark_ready again.
+        """Return to ``INITIALIZING`` so an in-process supervisor can re-compose.
 
-        Called by the serve_daemon in-process supervisor before it
-        composes a FRESH app instance after a graph error. Without this, the
-        module singleton is already past INITIALIZING and the second compose's
-        mark_ready raises.
+        Without this reset, a second compose after a mid-study graph crash would
+        fail in :meth:`mark_ready`.
         """
         with self._lock:
             self.status = INITIALIZING
@@ -99,19 +94,17 @@ class DaemonState:
             self.queue_depth = 0
 
     def set_queue_depth(self, n: int) -> None:
-        """Update the waiting-queue depth (admitter/handler bookkeeping)."""
+        """Update the waiting-queue depth."""
         with self._lock:
             self.queue_depth = int(n)
 
     def set_queue_capacity(self, n: int) -> None:
-        """Set the queue capacity (from MAP_GRPC_QUEUE_DEPTH at Ingress init)."""
+        """Set the queue capacity (e.g. from ``MAP_GRPC_QUEUE_DEPTH``)."""
         with self._lock:
             self.queue_capacity = int(n)
 
-    # -- readers ----------------------------------------------------------------
-
     def snapshot(self) -> Dict[str, Any]:
-        """Plain-dict copy for CheckHealth (status, uid, depth, capacity)."""
+        """Return a plain-dict copy for ``CheckHealth``."""
         with self._lock:
             return {
                 "status": self.status,
