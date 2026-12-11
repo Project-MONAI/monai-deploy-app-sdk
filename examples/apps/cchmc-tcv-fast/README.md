@@ -197,6 +197,14 @@ docker run -d --name tcv-serve \
 - **Kill safety:** SIGKILL mid-write → **0 files at the final output path**
   (atomic staging-then-rename at egress); re-submitting the killed uid
   republishes idempotently after a restart.
+- **Timeout (`DEADLINE_EXCEEDED`) retries:** if a queued study expires before
+  entering the pipeline, it is skipped cleanly. If an *already-running* study
+  times out, the active pipeline still drains to completion and publishes on
+  success (while `study_uid` stays reserved, returning `ALREADY_EXISTS` to
+  immediate retries). Before retrying to the same `output_path`, poll
+  `CheckHealth` until `status == "IDLE"` (or `in_flight_study_uid != study_uid`)
+  and check whether `output_path` was already published; if not, re-submit
+  (`publish_study` atomically replaces any prior output).
 
 ---
 

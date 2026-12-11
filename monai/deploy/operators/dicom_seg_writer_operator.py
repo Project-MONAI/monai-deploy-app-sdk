@@ -325,9 +325,16 @@ class DICOMSegmentationWriterOperator(Operator):
             self.create_dicom_seg(seg_image_numpy, dicom_series, output_dir)
             break
 
-    def _normalize_explicit_layout(self, arr: np.ndarray) -> np.ndarray:
+    def _normalize_explicit_layout(self, arr: np.ndarray, cols: int, rows: int, num_frames: int) -> np.ndarray:
         if self._input_array_layout == "whd":
-            if arr.ndim == 4 and arr.shape[0] == 1:
+            # Squeeze a leading channel axis ONLY when it unambiguously represents
+            # channel-first (1, W, H, D) and NOT multi-segment (W=1, H, D, segs).
+            if (
+                arr.ndim == 4
+                and arr.shape[0] == 1
+                and arr.shape[1:] == (cols, rows, num_frames)
+                and arr.shape[:3] != (cols, rows, num_frames)
+            ):
                 arr = arr[0]
             if arr.ndim not in (3, 4):
                 raise ValueError(
@@ -359,12 +366,12 @@ class DICOMSegmentationWriterOperator(Operator):
         their current behavior).
         """
         arr = np.asarray(image)
-        if self._input_array_layout is not None:
-            return self._normalize_explicit_layout(arr)
         sop_instances = dicom_series.get_sop_instances()
         num_frames = len(sop_instances)
         src0 = sop_instances[0].get_native_sop_instance()
         rows, cols = src0.Rows, src0.Columns
+        if self._input_array_layout is not None:
+            return self._normalize_explicit_layout(arr, cols=cols, rows=rows, num_frames=num_frames)
         if arr.ndim == 4 and arr.shape[0] == 1 and num_frames != 1:
             arr = arr[0]
         if (

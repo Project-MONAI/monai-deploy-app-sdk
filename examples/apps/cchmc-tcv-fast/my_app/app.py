@@ -833,8 +833,8 @@ class TCVNNUnetFastApp(Application):
         import pydicom as _pydicom
 
         from monai.deploy.serve import STATE as _STATE
-        from monai.deploy.serve import nvml_device_index as _nvml_device_index
         from monai.deploy.serve import nvml_free_vram_bytes as _nvml_free_vram_bytes
+        from monai.deploy.serve import nvml_memory_info as _nvml_memory_info
         from monai.deploy.serve.operators import EgressOperator as _EgressOperator
         from monai.deploy.serve.operators import GrpcIngressOperator as _GrpcIngressOperator
 
@@ -1167,25 +1167,21 @@ class TCVNNUnetFastApp(Application):
         # reuse). NVML index follows CUDA_VISIBLE_DEVICES (F2 fix).
         # On pynvml failure the headroom stays None and the per-RPC gate
         # falls back to the plans-median flat estimate.
-        try:
-            import pynvml
-
-            pynvml.nvmlInit()
-            _mem = pynvml.nvmlDeviceGetMemoryInfo(pynvml.nvmlDeviceGetHandleByIndex(_nvml_device_index()))
+        _mem_info = _nvml_memory_info()
+        if _mem_info is not None:
+            _total_b, _used_b, _ = _mem_info
             _slack_mb = int(os.environ.get("BUDGET_CEILING_SLACK_MB", "512"))
-            _budget_state["headroom_mib"] = (_mem.total - _mem.used) / 2**20 - _slack_mb
+            _budget_state["headroom_mib"] = (_total_b - _used_b) / 2**20 - _slack_mb
             self._logger.info(
-                "budget_ceiling: total=%.0f MiB startup_used=%.0f MiB slack=%d MiB -> headroom=%.0f MiB (index %d)",
-                _mem.total / 2**20,
-                _mem.used / 2**20,
+                "budget_ceiling: total=%.0f MiB startup_used=%.0f MiB slack=%d MiB -> headroom=%.0f MiB (device=%s)",
+                _total_b / 2**20,
+                _used_b / 2**20,
                 _slack_mb,
                 _budget_state["headroom_mib"],
-                _nvml_device_index(),
+                os.environ.get("CUDA_VISIBLE_DEVICES", "0"),
             )
-        except Exception as exc:  # noqa: BLE001 - gate degrades to flat estimate
-            self._logger.warning(
-                "budget_ceiling: pynvml unavailable (%s); per-RPC gate uses plans-median fallback", exc
-            )
+        else:
+            self._logger.warning("budget_ceiling: pynvml unavailable; per-RPC gate uses plans-median fallback")
 
         if os.environ.get("HOLOSCAN_CONCURRENT_FRAGMENTS", "1") != "0":
             self.scheduler(EventBasedScheduler(self, worker_thread_number=5, name="concurrent"))

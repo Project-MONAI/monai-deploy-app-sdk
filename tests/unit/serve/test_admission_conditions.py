@@ -14,10 +14,16 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
+from unittest import mock
 
 import pytest
 
-from monai.deploy.serve.admission import nvml_device_index, uid_matches_on_disk
+from monai.deploy.serve.admission import (
+    nvml_device_handle,
+    nvml_device_index,
+    nvml_memory_info,
+    uid_matches_on_disk,
+)
 from monai.deploy.serve.conditions import ReArmingCountCondition, SchedulingStatusType
 
 
@@ -43,6 +49,24 @@ def test_nvml_device_index_respects_cuda_visible_devices(monkeypatch):
     assert nvml_device_index() == 2
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "GPU-uuid-abc")
     assert nvml_device_index() == 0
+
+
+def test_nvml_device_handle_and_memory_info_resolve_uuid(monkeypatch):
+    calls = []
+    fake_pynvml = SimpleNamespace(
+        nvmlInit=lambda: None,
+        nvmlDeviceGetHandleByUUID=lambda u: calls.append(("uuid", u)) or "handle-uuid",
+        nvmlDeviceGetHandleByIndex=lambda i: calls.append(("index", i)) or f"handle-{i}",
+        nvmlDeviceGetMemoryInfo=lambda h: SimpleNamespace(total=100, used=40, free=60),
+    )
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "GPU-1234-5678")
+    assert nvml_device_handle(fake_pynvml) == "handle-uuid"
+    assert calls == [("uuid", b"GPU-1234-5678")]
+
+    with mock.patch.dict("sys.modules", {"pynvml": fake_pynvml}):
+        assert nvml_memory_info() == (100, 40, 60)
+
+    assert nvml_device_handle(fake_pynvml, device_index=3) == "handle-3"
 
 
 def test_rearming_count_condition_validation_and_rearm():

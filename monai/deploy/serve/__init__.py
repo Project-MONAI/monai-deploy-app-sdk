@@ -25,7 +25,13 @@ from __future__ import annotations
 import importlib.util
 from typing import Tuple
 
-from .admission import nvml_device_index, nvml_free_vram_bytes, uid_matches_on_disk
+from .admission import (
+    nvml_device_handle,
+    nvml_device_index,
+    nvml_free_vram_bytes,
+    nvml_memory_info,
+    uid_matches_on_disk,
+)
 from .conditions import ReArmingCountCondition
 from .context import StudyContext, clear, get_current, set_current
 from .daemon import run_serve_daemon
@@ -61,8 +67,10 @@ __all__ = [
     "create_study_scratch",
     "discard_stage",
     "get_current",
+    "nvml_device_handle",
     "nvml_device_index",
     "nvml_free_vram_bytes",
+    "nvml_memory_info",
     "publish_study",
     "purge_orphan_scratch_roots",
     "purge_stale_stage",

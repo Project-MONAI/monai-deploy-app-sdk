@@ -21,7 +21,13 @@ import logging
 import os
 from typing import Any, Optional, Tuple
 
-__all__ = ["uid_matches_on_disk", "nvml_device_index", "nvml_free_vram_bytes"]
+__all__ = [
+    "uid_matches_on_disk",
+    "nvml_device_index",
+    "nvml_device_handle",
+    "nvml_memory_info",
+    "nvml_free_vram_bytes",
+]
 
 _LOG = logging.getLogger(__name__)
 
@@ -70,6 +76,41 @@ def nvml_device_index() -> int:
     return 0
 
 
+def nvml_device_handle(pynvml_mod: Any, device_index: Optional[int] = None) -> Any:
+    """Resolve the NVML device handle for the active inference GPU.
+
+    When ``device_index`` is explicitly provided, uses that numeric NVML index.
+    Otherwise respects ``CUDA_VISIBLE_DEVICES``, resolving ``GPU-...`` / ``MIG-...``
+    UUIDs via ``nvmlDeviceGetHandleByUUID`` and numeric ordinals via
+    ``nvmlDeviceGetHandleByIndex``.
+    """
+    if device_index is not None:
+        return pynvml_mod.nvmlDeviceGetHandleByIndex(int(device_index))
+    raw = os.environ.get("CUDA_VISIBLE_DEVICES", "").strip()
+    first = raw.split(",")[0].strip() if raw else ""
+    if first.startswith(("GPU-", "MIG-")):
+        return pynvml_mod.nvmlDeviceGetHandleByUUID(first.encode("utf-8"))
+    return pynvml_mod.nvmlDeviceGetHandleByIndex(nvml_device_index())
+
+
+def nvml_memory_info(device_index: Optional[int] = None) -> Optional[Tuple[int, int, int]]:
+    """Return ``(total_bytes, used_bytes, free_bytes)`` via NVML, or ``None`` if unavailable.
+
+    Uses ``pynvml`` without creating a CUDA context, and resolves ``CUDA_VISIBLE_DEVICES``
+    UUIDs via :func:`nvml_device_handle` so startup and per-request checks target the same GPU.
+    """
+    try:
+        import pynvml  # type: ignore[import-not-found]
+
+        pynvml.nvmlInit()
+        handle = nvml_device_handle(pynvml, device_index=device_index)
+        info = pynvml.nvmlDeviceGetMemoryInfo(handle)
+        return int(info.total), int(info.used), int(info.free)
+    except Exception as exc:  # noqa: BLE001 - graceful degrade when NVML absent
+        _LOG.debug("nvml_memory_info unavailable: %s", exc)
+        return None
+
+
 def nvml_free_vram_bytes(device_index: Optional[int] = None) -> Optional[int]:
     """Return free GPU VRAM in bytes via NVML, or ``None`` if unavailable.
 
@@ -78,20 +119,5 @@ def nvml_free_vram_bytes(device_index: Optional[int] = None) -> Optional[int]:
     ``CUDA_VISIBLE_DEVICES`` specifies a GPU UUID (``GPU-...`` / ``MIG-...``),
     resolves the handle by UUID so telemetry targets the actual inference GPU.
     """
-    try:
-        import pynvml  # type: ignore[import-not-found]
-
-        pynvml.nvmlInit()
-        if device_index is not None:
-            handle = pynvml.nvmlDeviceGetHandleByIndex(int(device_index))
-        else:
-            raw = os.environ.get("CUDA_VISIBLE_DEVICES", "").strip()
-            first = raw.split(",")[0].strip() if raw else ""
-            if first.startswith(("GPU-", "MIG-")):
-                handle = pynvml.nvmlDeviceGetHandleByUUID(first.encode("utf-8"))
-            else:
-                handle = pynvml.nvmlDeviceGetHandleByIndex(nvml_device_index())
-        return int(pynvml.nvmlDeviceGetMemoryInfo(handle).free)
-    except Exception as exc:  # noqa: BLE001 - graceful degrade when NVML absent
-        _LOG.debug("nvml_free_vram_bytes unavailable: %s", exc)
-        return None
+    mem = nvml_memory_info(device_index=device_index)
+    return mem[2] if mem is not None else None
